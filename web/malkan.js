@@ -49,6 +49,36 @@
     for (const q of quotes) { state.quotes[q.token] = q; changed.add(q.token); if (q.ts && (!state.lastQuoteTs || q.ts > state.lastQuoteTs)) state.lastQuoteTs = q.ts; }
     if (full) render(); else patchRows(changed);
     renderIndices(); if (state.selected && changed.has(state.selected.token)) { renderDetailPrice(); renderPlan(state.selected); }
+    // the GFS zone membership moves with the live price: re-rank that table every few seconds
+    if (state.tab === 'gfs' && !full && Date.now() - (state._gfsRender || 0) > 5000) { state._gfsRender = Date.now(); render(); }
+  }
+
+  // ---------------------------------------------------------------- live RSI (Grandfather-Father-Son)
+  // Roll a timeframe's Wilder RSI forward with the live price: if today starts a new bar, the
+  // stored averages after the last bar apply; if the last stored bar IS today's bar, use the
+  // averages after the bar before it and treat the live price as that bar's close.
+  const rsiN = () => (state.data && state.data.params && state.data.params.rsi_period) || 14;
+  function weekKey(d) { const dt = new Date(d + 'T00:00:00Z'); dt.setUTCDate(dt.getUTCDate() + (5 - dt.getUTCDay() + 7) % 7); return dt.toISOString().slice(0, 10); }
+  function rollRsi(st, ltp, day, tf) {
+    const newBar = tf === 'D' ? day > st.last_date : tf === 'W' ? weekKey(day) !== weekKey(st.last_date) : day.slice(0, 7) !== st.last_date.slice(0, 7);
+    const G = newBar ? st.g_last : st.g_prev, L = newBar ? st.l_last : st.l_prev, C = newBar ? st.last_close : st.prev_close;
+    const n = rsiN(), d = ltp - C, g = Math.max(d, 0), l = Math.max(-d, 0);
+    const G2 = (G * (n - 1) + g) / n, L2 = (L * (n - 1) + l) / n;
+    if (L2 === 0) return G2 > 0 ? 100 : 50;
+    return 100 - 100 / (1 + G2 / L2);
+  }
+  function liveRsi(r, tf) {
+    const st = r.rsi_state && r.rsi_state[tf]; if (!st) return null;
+    const q = state.quotes[r.token]; if (!q || !q.ts) return st.rsi;
+    return rollRsi(st, q.ltp, q.ts.slice(0, 10), tf);
+  }
+  function gfsZone(r) {
+    const p = state.data.params || {}; const c = p.gfs_daily_center ?? 40, tol = p.gfs_daily_tol ?? 2, near = p.gfs_near_tol ?? 5;
+    const m = liveRsi(r, 'M'), w = liveRsi(r, 'W'), d = liveRsi(r, 'D'); const hi = p.gfs_rsi_high ?? 60;
+    if (m == null || w == null || d == null) return 'out';
+    if (m <= hi || w <= hi) return 'out';
+    const dist = Math.abs(d - c);
+    return dist <= tol ? 'in' : dist <= near ? 'near' : 'out';
   }
   function connectWS() {
     const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
@@ -139,6 +169,7 @@
     const sectors = (state.data.sectors || []).map(s => s.industry).sort();
     $('f-sector').innerHTML = '<option value="">all sectors</option>' + sectors.map(s => `<option>${s}</option>`).join('');
     $('n-s1').textContent = state.data.system1.length; $('n-s2').textContent = state.data.system2.length; $('n-s3').textContent = state.data.system3.length;
+    $('n-gfs').textContent = (state.data.gfs || []).filter(r => r.zone === 'in').length;
     await loadJournal(); render();
   }
   async function loadJournal() {
@@ -170,6 +201,7 @@
     s1: '<b>System 1 · Trend following (weekly, large caps, wealth creation).</b> Buy when the weekly RSI(14) closes above 60. Stop loss = previous week\'s 20-week SMA. Exit on a weekly close below the 20 SMA. Add (pyramid) when the rising SMA reaches your entry — never average down. Filters: strong sector, near all-time high, cup formation.',
     s2: '<b>System 2 · Cup strategy (scan monthly, trade daily, any stock).</b> The cup must be at least <b>5 years wide</b> — the longer the cup, the stronger the move. Resolution point (RP) = cup neckline. Buy at RP + 4 %, SL at RP − 2 %. Level 1: sell a third at +10 / +20 / +30 % and trail the SL to the previous level. Level 2: keep the last third with a trailing SL. Max target = cup depth above RP. Expect 1:3 in 4–8 weeks.',
     s3: '<b>System 3 · Positional (monthly RSI near 40).</b> Monthly RSI(14) between 40 and 50 — never below 40. Buy above the high of the first green weekly candle after a dip. SL = weekly swing low. Target 1 = 1:3; target 2 = the monthly swing high. Look for asymmetric risk (1:10).',
+    gfs: '<b>Grandfather–Father–Son.</b> Monthly RSI(14) above 60 (grandfather), weekly RSI(14) above 60 (father), and the daily RSI(14) pulled back to about 40 (son) — within ±2 is "in zone", within ±5 is "near". All three RSIs are recomputed from the live price on every refresh, so a stock can drift into or out of the zone during the session. Entry/stop below are suggestions only; the notes give none for this setup.',
     journal: '<b>Trade journal.</b> Entry date · entry · SL · risk per share · risk per trade · qty · exit price · exit date · P&L. Open trades show live P&L and rule alerts: stop hit, target reached (move the SL up), System-1 exit (weekly close below 20 SMA) and pyramid (SMA has reached your entry).',
     sectors: '<b>Sector strength (top-down filter).</b> Median 13-week and 4-week return of each Nifty 500 industry. System 1 says to start from the strongest sectors.',
   };
@@ -177,6 +209,7 @@
     s1: [['all', 'All'], ['buy', 'Fresh buys'], ['trend', 'In trend'], ['exit', 'Exits']],
     s2: [['all', 'All'], ['triggered', 'Triggered'], ['breakout', 'Above RP'], ['approaching', 'Approaching'], ['extended', 'Resolved earlier']],
     s3: [['all', 'All'], ['triggered', 'Triggered'], ['setup', 'Setup'], ['extended', 'Extended']],
+    gfs: [['in', 'In zone (38–42)'], ['near', 'Near (35–45)'], ['all', 'All candidates']],
     journal: [['all', 'All'], ['open', 'Open'], ['closed', 'Closed']],
     sectors: [],
   };
@@ -224,6 +257,18 @@
       { key: 't2', label: 'T2 (monthly high)', num: true, render: r => `${fmt(r.plan.target2)}<span class="nm">${r.plan.rr_target2}:1</span>`, get: r => r.plan.rr_target2 },
       { key: 'sector_rank', label: 'Sector', render: sectorCell },
     ],
+    gfs: [
+      { key: 'symbol', label: 'Stock', render: stockCell },
+      { key: 'zone', label: 'Zone', render: r => { const z = gfsZone(r); return `<span class="badge ${{ in: 'in', near: 'near', out: 'out' }[z]}">${{ in: 'In zone', near: 'Near', out: 'Out' }[z]}</span>`; }, get: r => ({ in: 0, near: 1, out: 2 })[gfsZone(r)] },
+      { key: 'ltp', label: 'LTP', num: true, render: ltpCell, get: livePx },
+      { key: 'chg', label: 'Day %', num: true, render: chgCell, get: r => (state.quotes[r.token] || {}).change_pct ?? -999 },
+      { key: 'rsi_m', label: 'Monthly RSI', num: true, render: r => `${fmt(liveRsi(r, 'M'), 1)}<span class="nm">scan ${fmt(r.rsi_m, 1)}</span>`, get: r => liveRsi(r, 'M') },
+      { key: 'rsi_w', label: 'Weekly RSI', num: true, render: r => `${fmt(liveRsi(r, 'W'), 1)}<span class="nm">scan ${fmt(r.rsi_w, 1)}</span>`, get: r => liveRsi(r, 'W') },
+      { key: 'rsi_d', label: 'Daily RSI', num: true, render: r => { const d = liveRsi(r, 'D'); return `<b>${fmt(d, 1)}</b><span class="nm">scan ${fmt(r.rsi_d, 1)}</span>`; }, get: r => liveRsi(r, 'D') },
+      { key: 'dist', label: 'From 40', num: true, render: r => { const d = liveRsi(r, 'D'); return d == null ? '—' : (d - 40 >= 0 ? '+' : '') + (d - 40).toFixed(1); }, get: r => Math.abs((liveRsi(r, 'D') ?? 99) - 40) },
+      { key: 'pct_from_ath', label: 'From ATH', num: true, render: r => pct(r.pct_from_ath) },
+      { key: 'sector_rank', label: 'Sector', render: sectorCell },
+    ],
     journal: [
       { key: 'symbol', label: 'Stock', render: t => `${t.symbol}<span class="nm">System ${t.system}</span>` },
       { key: 'status', label: 'Status', render: t => `<span class="badge ${t.status}">${t.status}</span>` },
@@ -268,15 +313,15 @@
     const d = state.data; if (!d) return [];
     if (state.tab === 'journal') return state.journal;
     if (state.tab === 'sectors') return d.sectors || [];
-    return d[{ s1: 'system1', s2: 'system2', s3: 'system3' }[state.tab]] || [];
+    return d[{ s1: 'system1', s2: 'system2', s3: 'system3', gfs: 'gfs' }[state.tab]] || [];
   }
+  const keyOf = (r) => state.tab === 'journal' ? r.status : state.tab === 's1' ? r.state : state.tab === 'gfs' ? gfsZone(r) : r.status;
   function currentRows() {
     let rows = rowsForTab();
     const q = $('f-search').value.trim().toLowerCase(), sec = $('f-sector').value;
     if (state.tab === 'journal') return rows.filter(t => (state.chip === 'all' || t.status === state.chip) && (!q || t.symbol.toLowerCase().includes(q)));
     if (state.tab === 'sectors') return rows;
-    const key = state.tab === 's1' ? 'state' : 'status';
-    return rows.filter(r => (state.chip === 'all' || r[key] === state.chip) && (!sec || r.industry === sec) && (!q || r.symbol.toLowerCase().includes(q) || r.name.toLowerCase().includes(q)));
+    return rows.filter(r => (state.chip === 'all' || keyOf(r) === state.chip) && (!sec || r.industry === sec) && (!q || r.symbol.toLowerCase().includes(q) || r.name.toLowerCase().includes(q)));
   }
   function sorted(rows) {
     if (!state.sort) return rows;
@@ -287,7 +332,8 @@
   function render() {
     if (!state.data) return;
     $('rules').innerHTML = RULES[state.tab];
-    const counts = {}; rowsForTab().forEach(r => { const k = state.tab === 'journal' ? r.status : state.tab === 's1' ? r.state : r.status; counts[k] = (counts[k] || 0) + 1; });
+    const counts = {}; rowsForTab().forEach(r => { const k = keyOf(r); counts[k] = (counts[k] || 0) + 1; });
+    if (state.tab === 'gfs' && !state.sort) state.sort = { key: 'dist', dir: 1 };
     $('chips').innerHTML = CHIPS[state.tab].map(([k, l]) => `<span class="chip ${state.chip === k ? 'active' : ''}" data-chip="${k}">${l}<span class="n">${k === 'all' ? rowsForTab().length : (counts[k] || 0)}</span></span>`).join('');
     $('chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { state.chip = c.dataset.chip; render(); });
     $('f-sector').parentElement.classList.toggle('hidden', state.tab === 'journal' || state.tab === 'sectors');
@@ -297,6 +343,9 @@
     $('grid-head').querySelectorAll('th').forEach(th => th.onclick = () => { const k = th.dataset.key; state.sort = { key: k, dir: state.sort && state.sort.key === k ? -state.sort.dir : 1 }; render(); });
     const rows = sorted(currentRows());
     $('empty').classList.toggle('hidden', rows.length > 0);
+    $('empty').textContent = state.tab === 'gfs' && state.chip !== 'all'
+      ? 'No stock is in this zone right now. The "All candidates" chip ranks every stock with monthly and weekly RSI above 60 by how close its daily RSI is to 40 — live.'
+      : 'Nothing matches the current filters.';
     const id = (r) => r.id || r.symbol || r.industry;
     $('grid-body').innerHTML = rows.map(r => `<tr data-id="${id(r)}" class="${state.selected && state.selected.symbol === r.symbol && state.tab !== 'sectors' ? 'sel' : ''}">` + cols.map(c => `<td class="${c.num ? 'num' : ''}" data-col="${c.key}">${c.render(r)}</td>`).join('') + '</tr>').join('');
     $('grid-body').querySelectorAll('tr').forEach(tr => tr.onclick = (ev) => {
@@ -306,23 +355,24 @@
       else select(r);
     });
   }
-  function findSignal(symbol) { for (const k of ['system1', 'system2', 'system3']) { const r = (state.data[k] || []).find(x => x.symbol === symbol); if (r) return r; } return null; }
+  function findSignal(symbol) { for (const k of ['system1', 'system2', 'system3', 'gfs']) { const r = (state.data[k] || []).find(x => x.symbol === symbol); if (r) return r; } return null; }
   function patchRows(changed) {
     const rows = currentRows(); const cols = COLS[state.tab]; if (state.tab === 'sectors') return;
     const byId = {}; rows.forEach(r => byId[r.id || r.symbol] = r);
-    const live = new Set(['ltp', 'chg', 'above_sma', 'vs_rp', 'to_entry', 'pnl', 'pnlp', 'alerts']);
+    const live = new Set(['ltp', 'chg', 'above_sma', 'vs_rp', 'to_entry', 'pnl', 'pnlp', 'alerts', 'zone', 'rsi_m', 'rsi_w', 'rsi_d', 'dist']);
     $('grid-body').querySelectorAll('tr').forEach(tr => {
       const r = byId[tr.dataset.id]; if (!r || !changed.has(r.token || r.isin)) return;
       tr.querySelectorAll('td').forEach(td => { const c = cols.find(k => k.key === td.dataset.col); if (c && live.has(c.key)) td.innerHTML = c.render(r); });
       tr.classList.remove('flash'); void tr.offsetWidth; tr.classList.add('flash');
     });
-    if (state.tab === 'journal') renderTiles();
+    if (state.tab === 'journal' || state.tab === 'gfs') renderTiles();
   }
   function renderTiles() {
     const d = state.data; let tiles = [];
     if (state.tab === 's1') { const s = d.system1; tiles = [['Fresh buys', s.filter(r => r.state === 'buy').length, 'RSI crossed 60 in the last 4 weeks'], ['In trend', s.filter(r => r.state === 'trend').length, 'RSI > 60 and above the 20 SMA'], ['Exits', s.filter(r => r.state === 'exit').length, 'closed below the 20 SMA this week'], ['Near ATH', s.filter(r => r.pct_from_ath > -5).length, 'within 5% of all-time high']]; }
     else if (state.tab === 's2') { const s = d.system2; tiles = [['Triggered', s.filter(r => r.status === 'triggered').length, 'crossed RP + 4% within 8 weeks'], ['Above RP', s.filter(r => r.status === 'breakout').length, 'waiting for the +4% filter'], ['Approaching', s.filter(r => r.status === 'approaching').length, 'within 20% below a 5-year-old neckline'], ['Resolved earlier', s.filter(r => r.status === 'extended').length, 'broke out more than 8 weeks ago — shows what the system produces']]; }
     else if (state.tab === 's3') { const s = d.system3; tiles = [['Triggered', s.filter(r => r.status === 'triggered').length, 'price crossed the signal high'], ['Setups', s.filter(r => r.status === 'setup').length, 'signal candle formed, waiting'], ['Asymmetric', s.filter(r => r.plan.rr_target2 >= 10).length, '≥ 1:10 to the monthly swing high'], ['Monthly RSI 40–50', s.length, 'of ' + d.scanned + ' scanned']]; }
+    else if (state.tab === 'gfs') { const g = d.gfs || []; const zones = g.map(gfsZone); const withQ = g.filter(r => state.quotes[r.token]).length; tiles = [['In zone now', zones.filter(z => z === 'in').length, 'daily RSI 38–42 with monthly and weekly above 60'], ['Near the zone', zones.filter(z => z === 'near').length, 'daily RSI 35–45, watch it drift'], ['Candidates', g.length, 'grandfather and father above 60 at the last scan'], ['Live', withQ ? `${withQ}/${g.length}` : '—', 'with a price in this session']]; }
     else if (state.tab === 'journal') { const o = state.journal.filter(t => t.status !== 'closed'), c = state.journal.filter(t => t.status === 'closed'); const open = o.reduce((a, t) => a + pnl(t), 0), realised = c.reduce((a, t) => a + pnl(t), 0); const risk = o.reduce((a, t) => a + (t.entry - t.sl) * t.qty, 0); tiles = [['Open trades', o.length, `${inr(o.reduce((a, t) => a + t.entry * t.qty, 0))} invested`], ['Open P&L', `<span class="${cls(open)}">${inr(open)}</span>`, 'at the latest price'], ['Realised P&L', `<span class="${cls(realised)}">${inr(realised)}</span>`, `${c.length} closed`], ['Risk on table', inr(risk), `${(risk / state.settings.capital * 100).toFixed(1)}% of capital`]]; }
     else { tiles = [['Strongest sector', (d.sectors[0] || {}).industry || '—', pct((d.sectors[0] || {}).ret_13w) + ' over 13 weeks'], ['Weakest sector', (d.sectors[d.sectors.length - 1] || {}).industry || '—', pct((d.sectors[d.sectors.length - 1] || {}).ret_13w) + ' over 13 weeks']]; }
     $('tiles').innerHTML = tiles.map(([k, v, s]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('');
@@ -345,7 +395,8 @@
     $('grid-body').querySelectorAll('tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.id === r.symbol));
     $('detail-empty').classList.add('hidden'); $('detail-body').classList.remove('hidden');
     $('d-symbol').textContent = r.symbol; $('d-name').textContent = `${r.name}${r.industry ? ' · ' + r.industry : ''}`;
-    const st = r.state || r.status || (r._journal ? 'open' : ''); const b = $('d-status'); b.textContent = st; b.className = 'badge ' + st;
+    const st = r.zone ? gfsZone(r) : (r.state || r.status || (r._journal ? 'open' : '')); const b = $('d-status'); b.textContent = r.zone ? { in: 'In zone', near: 'Near zone', out: 'Out of zone' }[st] : st; b.className = 'badge ' + st;
+    if (r.zone && state.tf !== 'D') { state.tf = 'D'; document.querySelectorAll('.seg').forEach(x => x.classList.toggle('active', x.dataset.tf === 'D')); }
     renderDetailPrice(); renderPlan(r); await drawChart(r);
   }
   function renderDetailPrice() {
@@ -354,18 +405,26 @@
     const when = q && q.ts ? ` · ${q.ts.slice(5, 10)} ${q.ts.slice(11, 16)}` : '';
     $('d-chg').innerHTML = q ? `<span class="${cls(q.change_pct)}">${pct(q.change_pct, 2)}</span> vs prev close ${fmt(q.prev_close)}${when}<br>O ${fmt(q.open)} H ${fmt(q.high)} L ${fmt(q.low)}` : `last close ${r.last_date || ''}`;
   }
-  function sysOf(r) { return r.state ? 1 : r.rp ? 2 : r.signal_date ? 3 : (r._journal ? +r._journal.system : 1); }
+  function sysOf(r) { return r.zone ? 4 : r.state ? 1 : r.rp ? 2 : r.signal_date ? 3 : (r._journal ? +r._journal.system : 1); }
   function renderPlan(r) {
     const sys = sysOf(r); const p = r.plan || {}; const px = livePx(r);
-    const entry = sys === 1 ? px : p.entry; const sl = p.sl; const rps = entry - sl; const R = rpt();
+    const entry = (sys === 1 || sys === 4) ? px : p.entry; const sl = p.sl; const rps = entry - sl; const R = rpt();
     const qty = rps > 0 ? Math.floor(R / rps) : 0; const invest = qty * entry;
     const kv = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
-    let html = `<h4>Trade plan · System ${sys}</h4><div class="kv">` +
-      kv(sys === 1 ? 'Entry (current price)' : 'Entry', inr(entry)) + kv('Stop loss', inr(sl)) + kv('Risk per share', fmt(rps)) +
+    let html = `<h4>Trade plan · ${sys === 4 ? 'Grandfather–Father–Son' : 'System ' + sys}</h4><div class="kv">` +
+      kv((sys === 1 || sys === 4) ? 'Entry (current price)' : 'Entry', inr(entry)) + kv('Stop loss', inr(sl)) + kv('Risk per share', fmt(rps)) +
       kv('Risk per trade', inr(R)) + kv('Qty', qty ? qty.toLocaleString('en-IN') : '—') + kv('Investment', `${inr(invest)}<span class="nm">${(invest / state.settings.capital * 100).toFixed(1)}% of capital</span>`) + '</div>';
     if (rps <= 0 || px < sl) html += `<div class="warn">Price is at or below the stop loss — do not buy.</div>`;
     let targets = [];
-    if (sys === 1) {
+    if (sys === 4) {
+      const m = liveRsi(r, 'M'), w = liveRsi(r, 'W'), d = liveRsi(r, 'D');
+      html += `<table><thead><tr><th>Timeframe</th><th class="num">RSI now</th><th class="num">At scan</th><th>Rule</th></tr></thead><tbody>` +
+        `<tr><td>Grandfather · monthly</td><td class="num">${fmt(m, 1)}</td><td class="num">${fmt(r.rsi_m, 1)}</td><td>${m > 60 ? 'above 60 ✓' : 'below 60 ✗'}</td></tr>` +
+        `<tr><td>Father · weekly</td><td class="num">${fmt(w, 1)}</td><td class="num">${fmt(r.rsi_w, 1)}</td><td>${w > 60 ? 'above 60 ✓' : 'below 60 ✗'}</td></tr>` +
+        `<tr><td>Son · daily</td><td class="num"><b>${fmt(d, 1)}</b></td><td class="num">${fmt(r.rsi_d, 1)}</td><td>${Math.abs(d - 40) <= 2 ? 'in the 38–42 zone ✓' : Math.abs(d - 40) <= 5 ? 'near the zone' : 'out of the zone'}</td></tr></tbody></table>`;
+      html += `<div class="note">Suggested only (the notes give no entry/exit for this setup): SL = 10-day low ${fmt(p.sl)}, target 1 = 1:3 at ${fmt(entry + 3 * rps)}. ${r.pct_from_ath > -5 ? 'Near its all-time high.' : `${pct(r.pct_from_ath)} from its all-time high.`} Sector rank ${r.sector_rank ?? '—'}.</div>`;
+      targets = [entry + 3 * rps];
+    } else if (sys === 1) {
       html += `<div class="note">Exit on a weekly close below the 20-week SMA (${fmt(r.sma20_w)}). Pyramid: add a position when the 20 SMA rises to ${inr(entry)}${r.sma20_w >= entry ? ' — <b>it has</b>' : ''}. ${r.pct_from_ath > -5 ? 'Near its all-time high ✓' : `${pct(r.pct_from_ath)} from its all-time high`}. Sector rank ${r.sector_rank ?? '—'}.</div>`;
     } else if (sys === 2) {
       const third = Math.floor(qty / 3);
@@ -403,7 +462,7 @@
     for (const l of (state._lines || [])) state.series.candles.removePriceLine(l); state._lines = [];
     const add = (price, title) => price && state._lines.push(state.series.candles.createPriceLine({ price, color: cssVar('--series-7'), lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title }));
     const p = r.plan || {}; const sys = sysOf(r);
-    if (sys === 1) { add(p.sl, 'SL'); } else if (sys === 2) { add(r.rp, 'RP'); add(p.entry, 'entry'); add(p.sl, 'SL'); (p.level1 || []).forEach((t, i) => add(t, `T${i + 1}`)); } else { add(p.entry, 'entry'); add(p.sl, 'SL'); add(p.target1, 'T1'); add(p.target2, 'T2'); }
+    if (sys === 1 || sys === 4) { add(p.sl, 'SL'); } else if (sys === 2) { add(r.rp, 'RP'); add(p.entry, 'entry'); add(p.sl, 'SL'); (p.level1 || []).forEach((t, i) => add(t, `T${i + 1}`)); } else { add(p.entry, 'entry'); add(p.sl, 'SL'); add(p.target1, 'T1'); add(p.target2, 'T2'); }
     if (r._journal) { add(r._journal.entry, 'entry'); add(r._journal.sl, 'SL'); }
     const n = bars.length; const span = state.tf === 'M' ? 60 : state.tf === 'W' ? 80 : 180;
     state.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - span), to: n + 2 });
@@ -437,7 +496,12 @@
 
   // ---------------------------------------------------------------- wiring
   function setTab() { document.querySelectorAll('#tabs .tab').forEach(x => x.classList.toggle('active', x.dataset.tab === state.tab)); }
-  document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => { state.tab = t.dataset.tab; state.chip = 'all'; state.sort = null; setTab(); render(); if (STATIC) pollUpstox(); });
+  document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => {
+    state.tab = t.dataset.tab; state.sort = null;
+    // GFS: open on "in zone" when something is there, otherwise on the full ranked candidate list
+    state.chip = t.dataset.tab === 'gfs' ? ((state.data.gfs || []).some(r => gfsZone(r) === 'in') ? 'in' : 'all') : 'all';
+    setTab(); render(); if (STATIC) pollUpstox();
+  });
   document.querySelectorAll('.seg').forEach(s => s.onclick = () => { document.querySelectorAll('.seg').forEach(x => x.classList.remove('active')); s.classList.add('active'); state.tf = s.dataset.tf; if (state.selected) drawChart(state.selected); });
   $('f-search').oninput = render; $('f-sector').onchange = render;
   $('refresh-btn').onclick = () => STATIC ? pollUpstox() : loadStatus();

@@ -159,6 +159,7 @@ td .nm { color: var(--muted); font-size: 12px; display: block; max-width: 220px;
 .badge.breakout, .badge.setup { color: var(--series-2); border-color: var(--series-2); }
 .badge.approaching { color: var(--muted); }
 .badge.open { color: var(--series-1); } .badge.closed { color: var(--muted); }
+.badge.in { color: var(--up); border-color: var(--up); } .badge.near { color: var(--series-2); border-color: var(--series-2); } .badge.out { color: var(--muted); }
 .sw.sma { background: var(--series-2); } .sw.lvl { background: var(--series-7); }
 .chart.rsi { height: 120px; margin-top: 4px; }
 .plan { margin-top: 12px; border-top: 1px solid var(--grid); padding-top: 10px; font-size: 13px; }

@@ -113,6 +113,12 @@ A second page implements the three systems from the Malkansview class notes on t
 | 2 · Cup | monthly chart, cup at least **5 years wide** and ≥ 15 % deep | RP (neckline) + 4 % | RP − 2 % | level 1: +10/20/30 % selling a third each and trailing the SL; level 2 keeps the last third; max target = cup depth |
 | 3 · Positional | monthly RSI(14) between 40 and 50 | high of the first green weekly candle | weekly swing low | target 1 = 1:3, target 2 = monthly swing high |
 
+| Grandfather–Father–Son | monthly RSI(14) > 60, weekly RSI(14) > 60, daily RSI(14) within ±2 of 40 (±5 = "near") | current price (suggested) | 10-day low (suggested) | 1:3 (suggested) — the notes give no rules for this setup |
+
+The Grandfather–Father–Son tab is live in a stronger sense: the scan stores each
+timeframe's Wilder averages, and the page rolls the monthly, weekly and daily RSI forward
+with every 1-minute price, so stocks move into and out of the 38–42 zone during the session.
+
 Position size = (capital × risk %) ÷ (entry − SL); capital and risk are set at the top of
 the page. The journal stores entry date, entry, SL, risk per share/trade, qty, exit and
 P&L, and raises alerts (stop hit, target reached, System-1 exit, pyramid). Locally it is

@@ -69,7 +69,7 @@ def build():
         (SITE / "data" / "malkan.json").write_text(json.dumps(mk, separators=(",", ":")))
         (SITE / "data" / "mhist").mkdir(exist_ok=True)
         p = MalkanParams.from_dict(mk.get("params", {}))
-        syms = {r["symbol"] for k in ("system1", "system2", "system3") for r in mk.get(k, [])}
+        syms = {r["symbol"] for k in ("system1", "system2", "system3", "gfs") for r in mk.get(k, [])}
 
         def pack(bars, ind):
             b = bars.copy()

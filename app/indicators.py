@@ -19,6 +19,20 @@ def rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return out
 
 
+def rsi_state(close: pd.Series, period: int = 14) -> pd.DataFrame:
+    """Wilder RSI together with its running average gain/loss, so a client can roll the RSI
+    forward with a live price: G' = (G*(n-1) + gain)/n, L' = (L*(n-1) + loss)/n."""
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    out = 100.0 - 100.0 / (1.0 + rs)
+    out[(avg_loss == 0) & (avg_gain > 0)] = 100.0
+    return pd.DataFrame({"rsi": out, "avg_gain": avg_gain, "avg_loss": avg_loss})
+
+
 def sma(close: pd.Series, period: int = 20) -> pd.Series:
     return close.rolling(period, min_periods=period).mean()
 

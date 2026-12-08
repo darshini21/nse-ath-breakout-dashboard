@@ -45,7 +45,7 @@ def _rows(results: dict) -> list[dict]:
     """Every stock that needs a live quote: breakout screen, Malkan signals and open journal trades."""
     rows = results.get("breakouts", []) + results.get("approaching", [])
     mk = STATE.get("malkan") or {}
-    rows += mk.get("system1", []) + mk.get("system2", []) + mk.get("system3", [])
+    rows += mk.get("system1", []) + mk.get("system2", []) + mk.get("system3", []) + mk.get("gfs", [])
     for t in J.list_trades():
         if t.get("status", "open") == "open" and t.get("isin"):
             rows.append({"token": t["isin"], "isin": t["isin"], "last_close": t.get("entry"), "prev_close": None, "last_date": None})
@@ -69,6 +69,7 @@ def _start_upstox(results: dict, book: QuoteBook):
                 + [r["token"] for r in mk.get("system1", []) if r.get("state") in ("buy", "exit")]
                 + [r["token"] for r in mk.get("system2", []) if r.get("status") in ("triggered", "breakout")]
                 + [r["token"] for r in mk.get("system3", []) if r.get("status") == "triggered"]
+                + [r["token"] for r in mk.get("gfs", [])]
                 + [r["token"] for r in results.get("breakouts", [])])
     feed = UpstoxPollFeed(keymap, closes, book, priority)
     feed.start()
@@ -122,7 +123,7 @@ def _startup():
                    "breakouts": [], "approaching": []}
     STATE["results"] = results
     STATE["malkan"] = load_malkan() or {"generated_at": None, "params": MalkanParams().to_dict(), "universe_size": 0,
-                                        "scanned": 0, "sectors": [], "system1": [], "system2": [], "system3": []}
+                                        "scanned": 0, "sectors": [], "system1": [], "system2": [], "system3": [], "gfs": []}
     _start_feed(results)
 
 

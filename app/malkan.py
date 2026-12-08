@@ -24,7 +24,7 @@ import pandas as pd
 
 from . import config as C
 from .history import load_history
-from .indicators import rsi, sma, to_weekly, to_monthly, period_complete
+from .indicators import rsi, rsi_state, sma, to_weekly, to_monthly, period_complete
 from .nifty500 import load_nifty500
 
 MALKAN_JSON = C.DATA / "malkan.json"
@@ -47,6 +47,11 @@ class MalkanParams:
     s3_swing_low_weeks: int = 10
     s3_swing_high_months: int = 24
     s3_trigger_weeks: int = 4
+    gfs_rsi_high: float = 60.0       # grandfather (monthly) and father (weekly) RSI must be above this
+    gfs_daily_center: float = 40.0   # son (daily) RSI should sit near this...
+    gfs_daily_tol: float = 2.0       # ...within +/- this ("in zone")
+    gfs_near_tol: float = 5.0        # +/- this = "near the zone", shown so you can watch it drift in live
+    gfs_sl_days: int = 10            # suggested stop = lowest low of the last N days (not from the notes)
     capital: float = 1_000_000.0
     risk_pct: float = 1.0
 
@@ -265,6 +270,51 @@ def system3(w: pd.DataFrame, m: pd.DataFrame, today: date, p: MalkanParams) -> d
     }
 
 
+# --------------------------------------------------------------------------- System 4: Grandfather-Father-Son
+def _tf_state(bars: pd.DataFrame, n: int) -> dict:
+    """Everything a browser needs to roll this timeframe's RSI forward with a live price."""
+    st = rsi_state(bars["close"], n)
+    last, prev = st.iloc[-1], st.iloc[-2]
+    return {
+        "last_date": bars["date"].iloc[-1].strftime("%Y-%m-%d"),
+        "last_close": float(bars["close"].iloc[-1]),
+        "prev_close": float(bars["close"].iloc[-2]),
+        "rsi": _r(last["rsi"], 1),
+        "g_last": float(last["avg_gain"]), "l_last": float(last["avg_loss"]),     # averages after the last bar
+        "g_prev": float(prev["avg_gain"]), "l_prev": float(prev["avg_loss"]),     # averages after the bar before it
+    }
+
+
+def gfs(daily: pd.DataFrame, w: pd.DataFrame, m: pd.DataFrame, today: date, p: MalkanParams) -> dict | None:
+    """Monthly RSI > 60 (grandfather), weekly RSI > 60 (father), daily RSI near 40 (son).
+
+    The RSIs here use the latest bar of each timeframe, partial or not; the page recomputes them
+    from the live price. Stocks whose daily RSI is within `gfs_near_tol` of the centre are kept
+    too, so the live view can show them drifting into the zone."""
+    n = p.rsi_period
+    if len(m) < n + 3 or len(w) < n + 3 or len(daily) < n + 3:
+        return None
+    sm, sw, sd = _tf_state(m, n), _tf_state(w, n), _tf_state(daily, n)
+    if any(v["rsi"] is None for v in (sm, sw, sd)):
+        return None
+    if sm["rsi"] <= p.gfs_rsi_high or sw["rsi"] <= p.gfs_rsi_high:
+        return None
+    dist = abs(sd["rsi"] - p.gfs_daily_center)
+    # every grandfather+father candidate is kept (zone "out" included) so the page can rank
+    # them by how close the son is to 40 and update that ranking live
+    zone = "in" if dist <= p.gfs_daily_tol else "near" if dist <= p.gfs_near_tol else "out"
+    last_close = float(daily["close"].iloc[-1])
+    sl = float(daily["low"].tail(p.gfs_sl_days).min())
+    return {
+        "zone": zone,
+        "rsi_m": sm["rsi"], "rsi_w": sw["rsi"], "rsi_d": sd["rsi"],
+        "rsi_state": {"M": sm, "W": sw, "D": sd},
+        "plan": {"entry": _r(last_close), "sl": _r(sl), "rps": _r(last_close - sl), "valid": last_close > sl,
+                 "target1": _r(last_close + 3 * (last_close - sl)),
+                 "note": f"Suggested only (not in the notes): SL = {p.gfs_sl_days}-day low, target 1 = 1:3."},
+    }
+
+
 # --------------------------------------------------------------------------- run
 def _sector_strength(returns: dict[str, list[tuple[float, float]]]) -> list[dict]:
     rows = []
@@ -282,7 +332,7 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
     p = p or MalkanParams()
     uni = load_nifty500()
     today = date.today()
-    s1, s2, s3 = [], [], []
+    s1, s2, s3, s4 = [], [], [], []
     sector_returns: dict[str, list] = {}
     stock_ret: dict[str, tuple] = {}
     scanned = 0
@@ -322,14 +372,18 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
             r3 = system3(w, m, today, p)
             if r3:
                 s3.append({**common, **r3})
+            r4 = gfs(daily, w, m, today, p)
+            if r4:
+                s4.append({**common, **r4})
         except Exception as e:  # one bad series must not kill the scan
             print(f"{row.symbol}: {e}")
 
     sectors = _sector_strength(sector_returns)
     rank = {s["industry"]: s["rank"] for s in sectors}
-    for lst in (s1, s2, s3):
+    for lst in (s1, s2, s3, s4):
         for r in lst:
             r["sector_rank"] = rank.get(r["industry"])
+    s4.sort(key=lambda r: abs(r["rsi_d"] - p.gfs_daily_center))
     order1 = {"buy": 0, "trend": 1, "exit": 2}
     s1.sort(key=lambda r: (order1[r["state"]], r["weeks_since_cross"] if r["weeks_since_cross"] is not None else 999, -(r["rsi_w"] or 0)))
     order2 = {"triggered": 0, "breakout": 1, "approaching": 2, "extended": 3}
@@ -341,7 +395,7 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
         "params": p.to_dict(),
         "universe_size": int(len(uni)), "scanned": scanned,
         "sectors": sectors,
-        "system1": s1, "system2": s2, "system3": s3,
+        "system1": s1, "system2": s2, "system3": s3, "gfs": s4,
     }
     if write:
         MALKAN_JSON.write_text(json.dumps(out, indent=1))
