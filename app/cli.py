@@ -6,6 +6,7 @@
   python -m app.cli serve               start the dashboard
   python -m app.cli export              build the static site (./site) for GitHub Pages
   python -m app.cli malkan              scan the Nifty 500 for Malkan system 1/2/3 signals
+  python -m app.cli monthly             re-download long monthly history (from 2000)
   python -m app.cli all                 universe -> history -> screen -> serve
 """
 from __future__ import annotations
@@ -30,24 +31,35 @@ def main(argv=None):
     sub.add_parser("serve").add_argument("--port", type=int, default=C.PORT)
     sub.add_parser("export", help="build the static site in ./site for GitHub Pages")
     sub.add_parser("malkan", help="scan the Nifty 500 for Malkan system 1/2/3 signals")
+    sub.add_parser("monthly", help="re-download long monthly history (from 2000) for the Nifty 500")
     sub.add_parser("all")
     a = ap.parse_args(argv)
 
     if a.cmd == "universe":
         from .universe import build_universe
-        from .nifty500 import build_nifty500
+        from .nifty500 import build_nifty500, build_fno
         build_universe(refresh=a.refresh)
         build_nifty500(refresh=a.refresh)
+        build_fno()
     elif a.cmd == "history":
         from .history import update_all
         from .nifty500 import load_nifty500
+        from .monthly import update_monthly
         update_all(a.symbols or None, full=a.full)
         if not a.symbols:
             update_all(full=a.full, universe=load_nifty500())
+            update_monthly(load_nifty500(), force=a.full)
+    elif a.cmd == "monthly":
+        from .nifty500 import load_nifty500
+        from .monthly import update_monthly
+        update_monthly(load_nifty500(), force=True)
     elif a.cmd == "malkan":
         from .malkan import run_malkan
         out = run_malkan()
-        print(f"Scanned {out['scanned']} Nifty 500 stocks: system1 {len(out['system1'])}, system2 {len(out['system2'])}, system3 {len(out['system3'])}")
+        h = out.get("hits_now", {})
+        print(f"Scanned {out['scanned']} Nifty 500 stocks: system1 {len(out['system1'])}, system2 {len(out['system2'])}, "
+              f"system3 {len(out['system3'])}, gfs {len(out['gfs'])}, rsi watch {len(out.get('rsi_watch', []))} | "
+              f"rocket {h.get('rocket', 0)}, pinpoint {h.get('pinpoint', 0)}, mbs {h.get('mbs', 0)}")
     elif a.cmd == "screen":
         from .config import ScreenParams
         from .screener import run_screen

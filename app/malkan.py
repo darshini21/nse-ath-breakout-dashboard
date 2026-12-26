@@ -24,8 +24,9 @@ import pandas as pd
 
 from . import config as C
 from .history import load_history
-from .indicators import rsi, rsi_state, sma, to_weekly, to_monthly, period_complete
-from .nifty500 import load_nifty500
+from .indicators import rsi, rsi_state, sma, to_weekly, to_monthly, to_quarterly, period_complete
+from .monthly import monthly_bars
+from .nifty500 import load_nifty500, load_fno
 
 MALKAN_JSON = C.DATA / "malkan.json"
 
@@ -52,6 +53,15 @@ class MalkanParams:
     gfs_daily_tol: float = 2.0       # ...within +/- this ("in zone")
     gfs_near_tol: float = 5.0        # +/- this = "near the zone", shown so you can watch it drift in live
     gfs_sl_days: int = 10            # suggested stop = lowest low of the last N days (not from the notes)
+    # Chartink scans (futures segment): Bullish Rocket, Bullish Pin Point Bottom Entry, Multi-Bagger Star
+    rsi_hi: float = 60.0             # monthly and weekly RSI must be above this (Rocket, Pin Point)
+    rocket_level: float = 60.0       # daily RSI crosses above this
+    pin_level: float = 40.0          # daily RSI was below this yesterday and is above it today
+    mbs_prev_below: float = 39.0     # monthly RSI one month ago below this...
+    mbs_now_above: float = 41.0      # ...and above this now...
+    mbs_q_above: float = 60.0        # ...with quarterly RSI above this
+    watch_margin: float = 3.0        # watch stocks this close to the M/W/Q thresholds, they can tip live
+    rocket_watch_low: float = 45.0   # watch Rocket candidates whose daily RSI sits between this and 60
     capital: float = 1_000_000.0
     risk_pct: float = 1.0
 
@@ -279,7 +289,9 @@ def _tf_state(bars: pd.DataFrame, n: int) -> dict:
         "last_date": bars["date"].iloc[-1].strftime("%Y-%m-%d"),
         "last_close": float(bars["close"].iloc[-1]),
         "prev_close": float(bars["close"].iloc[-2]),
-        "rsi": _r(last["rsi"], 1),
+        # 3 decimals: the rule checks compare against 60 / 40 / 39 / 41, a 1-decimal rounding could flip them
+        "rsi": _r(last["rsi"], 3),
+        "rsi_prev": _r(prev["rsi"], 3),                                           # the bar before ("1 day/month ago")
         "g_last": float(last["avg_gain"]), "l_last": float(last["avg_loss"]),     # averages after the last bar
         "g_prev": float(prev["avg_gain"]), "l_prev": float(prev["avg_loss"]),     # averages after the bar before it
     }
@@ -315,6 +327,57 @@ def gfs(daily: pd.DataFrame, w: pd.DataFrame, m: pd.DataFrame, today: date, p: M
     }
 
 
+# --------------------------------------------------------------------------- Chartink RSI scans
+def rsi_scans(daily: pd.DataFrame, w: pd.DataFrame, m: pd.DataFrame, q: pd.DataFrame, p: MalkanParams) -> dict | None:
+    """Bullish Rocket, Bullish Pin Point Bottom Entry and Multi-Bagger Star, as in the Chartink scans.
+
+    Rocket    monthly RSI > 60, weekly RSI > 60, daily RSI crossed above 60 (<= 60 a day ago, > 60 now)
+    Pin Point monthly RSI > 60, weekly RSI > 60, daily RSI < 40 a day ago and > 40 now
+    MBS       monthly RSI < 39 a month ago, monthly RSI > 41 now, quarterly RSI > 60
+    "Now" is the latest bar of each timeframe, partial or not, as on Chartink. The page rolls all
+    four RSIs forward with the live price, so the row also carries the stocks that are close enough
+    to tip during the session (the watch list), not only today's hits. F&O ("futures segment") is a
+    flag; the page applies it."""
+    n = p.rsi_period
+    if min(len(daily), len(w), len(m)) < n + 3:
+        return None
+    sd, sw, sm = _tf_state(daily, n), _tf_state(w, n), _tf_state(m, n)
+    sq = _tf_state(q, n) if len(q) >= n + 3 else None
+    if any(v["rsi"] is None or v["rsi_prev"] is None for v in (sd, sw, sm)):
+        return None
+    if sq is not None and (sq["rsi"] is None or sq["rsi_prev"] is None):
+        sq = None
+    hi, mg = p.rsi_hi, p.watch_margin
+    mw = sm["rsi"] > hi and sw["rsi"] > hi
+    hits = {
+        "rocket": bool(mw and sd["rsi_prev"] <= p.rocket_level < sd["rsi"]),
+        "pinpoint": bool(mw and sd["rsi_prev"] < p.pin_level < sd["rsi"]),
+        "mbs": bool(sq is not None and sm["rsi_prev"] < p.mbs_prev_below and sm["rsi"] > p.mbs_now_above and sq["rsi"] > p.mbs_q_above),
+    }
+    # watch: could qualify during the next session (the stored "now" becomes "a day ago")
+    near_mw = sm["rsi"] > hi - mg and sw["rsi"] > hi - mg
+    d_vals = (sd["rsi"], sd["rsi_prev"])
+    watch = []
+    if hits["rocket"] or (near_mw and any(p.rocket_watch_low <= x <= p.rocket_level for x in d_vals)):
+        watch.append("rocket")
+    if hits["pinpoint"] or (near_mw and min(d_vals) < p.pin_level):
+        watch.append("pinpoint")
+    if hits["mbs"] or (sq is not None and sq["rsi"] > p.mbs_q_above - mg and min(sm["rsi"], sm["rsi_prev"]) < p.mbs_prev_below):
+        watch.append("mbs")
+    if not watch:
+        return None
+    last_close = float(daily["close"].iloc[-1])
+    sl_d = float(daily["low"].tail(p.gfs_sl_days).min())
+    sl_m = float(m["low"].tail(2).min())
+    return {
+        "watch": watch, "hits": hits,
+        "rsi_state": {"D": sd, "W": sw, "M": sm, **({"Q": sq} if sq else {})},
+        "plan": {"entry": _r(last_close), "sl": _r(sl_d), "sl_monthly": _r(sl_m), "rps": _r(last_close - sl_d), "valid": last_close > sl_d,
+                 "note": f"Suggested only (the scans give no exits): SL = {p.gfs_sl_days}-day low "
+                         f"(Multi-Bagger Star: the low of the last two monthly bars), target 1 = 1:3."},
+    }
+
+
 # --------------------------------------------------------------------------- run
 def _sector_strength(returns: dict[str, list[tuple[float, float]]]) -> list[dict]:
     rows = []
@@ -332,17 +395,25 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
     p = p or MalkanParams()
     uni = load_nifty500()
     today = date.today()
-    s1, s2, s3, s4 = [], [], [], []
+    s1, s2, s3, s4, s5 = [], [], [], [], []
     sector_returns: dict[str, list] = {}
     stock_ret: dict[str, tuple] = {}
     scanned = 0
     cache = {}
+    fno = load_fno()
+    try:  # all-time-high breakouts from the other screener, for the confluence view
+        from .screener import load_results
+        ath = {r["symbol"]: r for r in ((load_results() or {}).get("breakouts") or [])}
+    except Exception:
+        ath = {}
     for row in uni.itertuples(index=False):
         daily = load_history(row.symbol)
         if daily is None or len(daily) < 120:
             continue
         scanned += 1
-        w, m = to_weekly(daily), to_monthly(daily)
+        # monthly RSIs use the long series (back to 2000); the cup strategy keeps its 10-year monthly bars
+        w, m, dm = to_weekly(daily), monthly_bars(row.symbol, daily), to_monthly(daily)
+        q = to_quarterly(m)
         last_close = float(daily["close"].iloc[-1])
         c = daily["close"]
         r13 = (last_close / float(c.iloc[-66]) - 1) * 100 if len(c) > 66 else 0.0
@@ -360,13 +431,14 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
             "pct_from_ath": round((last_close / float(daily["close"].max()) - 1) * 100, 1),
             "ret_13w": round(r13, 1), "ret_4w": round(r4, 1),
             "avg_vol_20d": int(daily["volume"].tail(20).mean()),
+            "fno": row.symbol in fno,
         }
         cache[row.symbol] = common
         try:
             r1 = system1(w, today, p)
             if r1:
                 s1.append({**common, **r1})
-            r2 = system2(daily, m, today, p)
+            r2 = system2(daily, dm, today, p)
             if r2:
                 s2.append({**common, **r2})
             r3 = system3(w, m, today, p)
@@ -375,12 +447,15 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
             r4 = gfs(daily, w, m, today, p)
             if r4:
                 s4.append({**common, **r4})
+            r5 = rsi_scans(daily, w, m, q, p)
+            if r5:
+                s5.append({**common, **r5})
         except Exception as e:  # one bad series must not kill the scan
             print(f"{row.symbol}: {e}")
 
     sectors = _sector_strength(sector_returns)
     rank = {s["industry"]: s["rank"] for s in sectors}
-    for lst in (s1, s2, s3, s4):
+    for lst in (s1, s2, s3, s4, s5):
         for r in lst:
             r["sector_rank"] = rank.get(r["industry"])
     s4.sort(key=lambda r: abs(r["rsi_d"] - p.gfs_daily_center))
@@ -396,6 +471,11 @@ def run_malkan(p: MalkanParams | None = None, write: bool = True) -> dict:
         "universe_size": int(len(uni)), "scanned": scanned,
         "sectors": sectors,
         "system1": s1, "system2": s2, "system3": s3, "gfs": s4,
+        "rsi_watch": s5,
+        # scan-time hits, futures segment only (as the Chartink scans run)
+        "hits_now": {k: sum(1 for r in s5 if r["hits"][k] and r["fno"]) for k in ("rocket", "pinpoint", "mbs")},
+        "ath_breakouts": [{"symbol": s, "breakout_date": r["base"]["breakout_date"], "pattern": r.get("pattern")}
+                          for s, r in ath.items() if s in cache],
     }
     if write:
         MALKAN_JSON.write_text(json.dumps(out, indent=1))

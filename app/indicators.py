@@ -57,6 +57,11 @@ def to_monthly(df: pd.DataFrame) -> pd.DataFrame:
     return _resample(df, "ME")
 
 
+def to_quarterly(df: pd.DataFrame) -> pd.DataFrame:
+    """Calendar quarters (Jan-Mar, Apr-Jun, ...). Works on daily or monthly bars."""
+    return _resample(df, "QE")
+
+
 def period_complete(last_date: pd.Timestamp, today, rule: str) -> bool:
     """Has the week/month containing last_date already ended (as of today)?"""
     last_date = pd.Timestamp(last_date)

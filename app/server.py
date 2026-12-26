@@ -24,7 +24,8 @@ from .history import load_history
 from .live import QuoteBook, AngelFeed, SimulatedFeed, UpstoxPollFeed, market_state
 from .screener import load_results, run_screen, to_weekly
 from .malkan import load_malkan, run_malkan, MalkanParams
-from .indicators import rsi, sma, to_weekly as _tw, to_monthly as _tm
+from .indicators import rsi, sma, to_weekly as _tw
+from .monthly import monthly_bars
 from . import journal as J
 
 app = FastAPI(title="NSE ATH Breakout Dashboard")
@@ -45,7 +46,7 @@ def _rows(results: dict) -> list[dict]:
     """Every stock that needs a live quote: breakout screen, Malkan signals and open journal trades."""
     rows = results.get("breakouts", []) + results.get("approaching", [])
     mk = STATE.get("malkan") or {}
-    rows += mk.get("system1", []) + mk.get("system2", []) + mk.get("system3", []) + mk.get("gfs", [])
+    rows += mk.get("system1", []) + mk.get("system2", []) + mk.get("system3", []) + mk.get("gfs", []) + mk.get("rsi_watch", [])
     for t in J.list_trades():
         if t.get("status", "open") == "open" and t.get("isin"):
             rows.append({"token": t["isin"], "isin": t["isin"], "last_close": t.get("entry"), "prev_close": None, "last_date": None})
@@ -70,6 +71,7 @@ def _start_upstox(results: dict, book: QuoteBook):
                 + [r["token"] for r in mk.get("system2", []) if r.get("status") in ("triggered", "breakout")]
                 + [r["token"] for r in mk.get("system3", []) if r.get("status") == "triggered"]
                 + [r["token"] for r in mk.get("gfs", [])]
+                + [r["token"] for r in mk.get("rsi_watch", [])]
                 + [r["token"] for r in results.get("breakouts", [])])
     feed = UpstoxPollFeed(keymap, closes, book, priority)
     feed.start()
@@ -123,7 +125,8 @@ def _startup():
                    "breakouts": [], "approaching": []}
     STATE["results"] = results
     STATE["malkan"] = load_malkan() or {"generated_at": None, "params": MalkanParams().to_dict(), "universe_size": 0,
-                                        "scanned": 0, "sectors": [], "system1": [], "system2": [], "system3": [], "gfs": []}
+                                        "scanned": 0, "sectors": [], "system1": [], "system2": [], "system3": [], "gfs": [],
+                                        "rsi_watch": [], "hits_now": {}, "ath_breakouts": []}
     _start_feed(results)
 
 
@@ -155,8 +158,8 @@ def malkan_history(symbol: str):
         raise HTTPException(404, f"No history for {symbol}")
     p = MalkanParams.from_dict(STATE["malkan"].get("params", {}))
     cutoff = df["date"].iloc[-1] - pd.Timedelta(days=366)
-    return {"symbol": symbol.upper(), "W": _pack_bars(_tw(df), True, p), "M": _pack_bars(_tm(df), True, p),
-            "D": _pack_bars(df[df["date"] >= cutoff], False, p)}
+    return {"symbol": symbol.upper(), "W": _pack_bars(_tw(df), True, p), "M": _pack_bars(monthly_bars(symbol.upper(), df), True, p),
+            "D": [x for x in _pack_bars(df, True, p) if x[0] >= cutoff.strftime("%Y-%m-%d")]}
 
 
 @app.post("/api/malkan/rescan")

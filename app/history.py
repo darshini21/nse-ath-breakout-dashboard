@@ -36,6 +36,26 @@ def _last_trading_day(today: date) -> date:
     return d
 
 
+OVERLAP_DAYS = 10          # re-fetch this many calendar days of stored history on every update
+ADJ_TOLERANCE = 0.02       # stored vs fresh closes differing by more than this = a split/bonus was applied
+JUMP_LIMIT = 0.40          # a recent one-day move bigger than this is treated as an unadjusted split/bonus
+JUMP_WINDOW = 60           # ...when it falls in the last this-many bars
+
+
+def _needs_full_refresh(existing: pd.DataFrame, new: pd.DataFrame) -> bool:
+    """Upstox back-adjusts history for splits and bonuses; our incrementally appended copy does not.
+    Detect that two ways: the re-fetched overlap disagrees with what we stored, or the recent stored
+    series contains an impossible one-day jump (the fake -50% of a 1:1 bonus)."""
+    if not new.empty:
+        both = existing.merge(new, on="date", suffixes=("_old", "_new"))
+        if len(both):
+            ratio = (both["close_new"] / both["close_old"]).median()
+            if abs(ratio - 1) > ADJ_TOLERANCE:
+                return True
+    tail = existing["close"].tail(JUMP_WINDOW).pct_change().abs()
+    return bool((tail > JUMP_LIMIT).any())
+
+
 def _update_one(row, today: date, target: date, floor: date, full: bool) -> str:
     sym = row.symbol
     listing = pd.Timestamp(row.listing_date).date()
@@ -43,14 +63,19 @@ def _update_one(row, today: date, target: date, floor: date, full: bool) -> str:
     existing = None if full else load_history(sym)
     if existing is not None and not existing.empty:
         last = existing["date"].max().date()
-        if last >= target:
+        if last >= target and not _needs_full_refresh(existing, existing.iloc[0:0]):
             return "current"
-        start = last + timedelta(days=1)
-    new = upstox.daily_candles(row.upstox_key, start, today)
-    if existing is not None and not existing.empty:
+        overlap_from = max(last - timedelta(days=OVERLAP_DAYS), start)
+        new = upstox.daily_candles(row.upstox_key, overlap_from, today)
+        if _needs_full_refresh(existing, new):
+            new = upstox.daily_candles(row.upstox_key, start, today)
+            if new.empty:
+                return "nodata"
+            new.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True).to_parquet(hist_path(sym), index=False)
+            return "readjusted"
         df = pd.concat([existing, new], ignore_index=True) if not new.empty else existing
     else:
-        df = new
+        df = upstox.daily_candles(row.upstox_key, start, today)
     if df is None or df.empty:
         return "nodata"
     df = df.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
@@ -74,7 +99,7 @@ def update_all(symbols: list[str] | None = None, full: bool = False, workers: in
 
     rows = list(uni.itertuples(index=False))
     n = len(rows)
-    counts = {"updated": 0, "current": 0, "nodata": 0, "failed": 0}
+    counts = {"updated": 0, "current": 0, "nodata": 0, "failed": 0, "readjusted": 0}
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_update_one, r, today, target, floor, full): r.symbol for r in rows}
@@ -91,4 +116,4 @@ def update_all(symbols: list[str] | None = None, full: bool = False, workers: in
                       f"failed {counts['failed']}  req {upstox.stats['requests']} (429s {upstox.stats['throttled']})  ETA {eta/60:.1f} min",
                       end="", flush=True)
     print(f"\nHistory update complete: {counts['updated']} updated, {counts['current']} already current, "
-          f"{counts['nodata']} with no data, {counts['failed']} failed.")
+          f"{counts['readjusted']} re-downloaded for a split/bonus, {counts['nodata']} with no data, {counts['failed']} failed.")

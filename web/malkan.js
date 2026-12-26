@@ -49,9 +49,11 @@
     for (const q of quotes) { state.quotes[q.token] = q; changed.add(q.token); if (q.ts && (!state.lastQuoteTs || q.ts > state.lastQuoteTs)) state.lastQuoteTs = q.ts; }
     if (full) render(); else patchRows(changed);
     renderIndices(); if (state.selected && changed.has(state.selected.token)) { renderDetailPrice(); renderPlan(state.selected); }
-    // the GFS zone membership moves with the live price: re-rank that table every few seconds
-    if (state.tab === 'gfs' && !full && Date.now() - (state._gfsRender || 0) > 5000) { state._gfsRender = Date.now(); render(); }
+    // membership of the RSI-based tabs moves with the live price: re-rank those tables every few seconds
+    if (LIVE_TABS.has(state.tab) && !full && Date.now() - (state._gfsRender || 0) > 5000) { state._gfsRender = Date.now(); render(); }
+    else if (!full && Date.now() - (state._countsAt || 0) > 5000) { state._countsAt = Date.now(); renderCounts(); }
   }
+  const LIVE_TABS = new Set(['gfs', 'rocket', 'pinpoint', 'mbs', 'conf']);
 
   // ---------------------------------------------------------------- live RSI (Grandfather-Father-Son)
   // Roll a timeframe's Wilder RSI forward with the live price: if today starts a new bar, the
@@ -59,8 +61,13 @@
   // averages after the bar before it and treat the live price as that bar's close.
   const rsiN = () => (state.data && state.data.params && state.data.params.rsi_period) || 14;
   function weekKey(d) { const dt = new Date(d + 'T00:00:00Z'); dt.setUTCDate(dt.getUTCDate() + (5 - dt.getUTCDay() + 7) % 7); return dt.toISOString().slice(0, 10); }
+  const quarterKey = (d) => d.slice(0, 4) + 'Q' + (Math.floor((+d.slice(5, 7) - 1) / 3) + 1);
+  function isNewBar(lastDate, day, tf) {
+    return tf === 'D' ? day > lastDate : tf === 'W' ? weekKey(day) !== weekKey(lastDate)
+      : tf === 'Q' ? quarterKey(day) !== quarterKey(lastDate) : day.slice(0, 7) !== lastDate.slice(0, 7);
+  }
   function rollRsi(st, ltp, day, tf) {
-    const newBar = tf === 'D' ? day > st.last_date : tf === 'W' ? weekKey(day) !== weekKey(st.last_date) : day.slice(0, 7) !== st.last_date.slice(0, 7);
+    const newBar = isNewBar(st.last_date, day, tf);
     const G = newBar ? st.g_last : st.g_prev, L = newBar ? st.l_last : st.l_prev, C = newBar ? st.last_close : st.prev_close;
     const n = rsiN(), d = ltp - C, g = Math.max(d, 0), l = Math.max(-d, 0);
     const G2 = (G * (n - 1) + g) / n, L2 = (L * (n - 1) + l) / n;
@@ -71,6 +78,34 @@
     const st = r.rsi_state && r.rsi_state[tf]; if (!st) return null;
     const q = state.quotes[r.token]; if (!q || !q.ts) return st.rsi;
     return rollRsi(st, q.ltp, q.ts.slice(0, 10), tf);
+  }
+  // { prev, cur } for a timeframe: "cur" is the live bar, "prev" the bar before it (Chartink's "1 day/month ago").
+  function rsiPair(r, tf) {
+    const st = r.rsi_state && r.rsi_state[tf]; if (!st) return { prev: null, cur: null };
+    const q = state.quotes[r.token];
+    if (!q || !q.ts) return { prev: st.rsi_prev, cur: st.rsi };
+    const day = q.ts.slice(0, 10);
+    return { prev: isNewBar(st.last_date, day, tf) ? st.rsi : st.rsi_prev, cur: rollRsi(st, q.ltp, day, tf) };
+  }
+  // The three Chartink scans, evaluated on live RSIs. They run on the futures segment: the F&O
+  // toggle (on by default) applies that, off shows every Nifty 500 stock.
+  const SCAN_KEYS = ['rocket', 'pinpoint', 'mbs'];
+  const SCAN_NAME = { rocket: 'Bullish Rocket', pinpoint: 'Pin Point Bottom', mbs: 'Multi-Bagger Star' };
+  function scanChecks(r) {
+    const P = state.data.params || {}, hi = P.rsi_hi ?? 60;
+    const m = rsiPair(r, 'M'), w = rsiPair(r, 'W'), d = rsiPair(r, 'D'), q = rsiPair(r, 'Q');
+    const ok = (v, f) => v != null && f(v);
+    return {
+      m, w, d, q,
+      rocket: [ok(m.cur, v => v > hi), ok(w.cur, v => v > hi), ok(d.prev, v => v <= (P.rocket_level ?? 60)), ok(d.cur, v => v > (P.rocket_level ?? 60))],
+      pinpoint: [ok(m.cur, v => v > hi), ok(w.cur, v => v > hi), ok(d.prev, v => v < (P.pin_level ?? 40)), ok(d.cur, v => v > (P.pin_level ?? 40))],
+      mbs: [ok(m.prev, v => v < (P.mbs_prev_below ?? 39)), ok(m.cur, v => v > (P.mbs_now_above ?? 41)), ok(q.cur, v => v > (P.mbs_q_above ?? 60))],
+    };
+  }
+  function scanHit(r, key) {
+    if (!r.rsi_state) return false;
+    if (state.fnoOnly && !r.fno) return false;
+    return scanChecks(r)[key].every(Boolean);
   }
   function gfsZone(r) {
     const p = state.data.params || {}; const c = p.gfs_daily_center ?? 40, tol = p.gfs_daily_tol ?? 2, near = p.gfs_near_tol ?? 5;
@@ -104,7 +139,8 @@
     for (const [tok, key] of Object.entries(CFG.index_keys || {})) items.push({ tok, key });
     const seen = new Set();
     const add = (r) => { if (r && r.isin && !seen.has(r.isin)) { seen.add(r.isin); items.push({ tok: r.token || r.isin, key: `NSE_EQ|${r.isin}`, r }); } };
-    currentRows().forEach(add);
+    // live-RSI tabs: poll the whole candidate list, not just the rows on screen, or nothing could ever tip in
+    (LIVE_TABS.has(state.tab) ? rowsForTab() : currentRows()).forEach(add);
     state.journal.filter(t => t.status !== 'closed').forEach(t => add({ isin: t.isin, token: t.isin, last_close: t.entry, prev_close: null, last_date: null }));
     return items.slice(0, 220);
   }
@@ -169,7 +205,7 @@
     const sectors = (state.data.sectors || []).map(s => s.industry).sort();
     $('f-sector').innerHTML = '<option value="">all sectors</option>' + sectors.map(s => `<option>${s}</option>`).join('');
     $('n-s1').textContent = state.data.system1.length; $('n-s2').textContent = state.data.system2.length; $('n-s3').textContent = state.data.system3.length;
-    $('n-gfs').textContent = (state.data.gfs || []).filter(r => r.zone === 'in').length;
+    renderCounts();
     await loadJournal(); render();
   }
   async function loadJournal() {
@@ -202,6 +238,10 @@
     s2: '<b>System 2 · Cup strategy (scan monthly, trade daily, any stock).</b> The cup must be at least <b>5 years wide</b> — the longer the cup, the stronger the move. Resolution point (RP) = cup neckline. Buy at RP + 4 %, SL at RP − 2 %. Level 1: sell a third at +10 / +20 / +30 % and trail the SL to the previous level. Level 2: keep the last third with a trailing SL. Max target = cup depth above RP. Expect 1:3 in 4–8 weeks.',
     s3: '<b>System 3 · Positional (monthly RSI near 40).</b> Monthly RSI(14) between 40 and 50 — never below 40. Buy above the high of the first green weekly candle after a dip. SL = weekly swing low. Target 1 = 1:3; target 2 = the monthly swing high. Look for asymmetric risk (1:10).',
     gfs: '<b>Grandfather–Father–Son.</b> Monthly RSI(14) above 60 (grandfather), weekly RSI(14) above 60 (father), and the daily RSI(14) pulled back to about 40 (son) — within ±2 is "in zone", within ±5 is "near". All three RSIs are recomputed from the live price on every refresh, so a stock can drift into or out of the zone during the session. Entry/stop below are suggestions only; the notes give none for this setup.',
+    rocket: '<b>Bullish Rocket</b> (Chartink, futures segment). Monthly RSI(14) above 60, weekly RSI(14) above 60, and the daily RSI(14) <b>crosses above 60</b>: 60 or below a day ago, above 60 now. "Qualifies now" is recomputed from the live price; the watchlist holds stocks close enough to cross during the session. A cross is a one-day event: tomorrow it drops off unless it crosses again.',
+    pinpoint: '<b>Bullish Pin Point Bottom Entry</b> (Chartink, futures segment). Monthly RSI(14) above 60, weekly RSI(14) above 60, daily RSI(14) <b>below 40 a day ago and above 40 now</b> — a strong stock turning up out of a sharp dip. Live-recomputed; the watchlist holds strong stocks whose daily RSI is below 40.',
+    mbs: '<b>Multi-Bagger Star</b> (Chartink, futures segment). Monthly RSI(14) <b>below 39 a month ago and above 41 now</b>, with quarterly RSI(14) above 60 — a long-term leader bouncing off a monthly oversold reading. Monthly and quarterly RSI use history back to 2000 so they agree with charting sites. Live-recomputed.',
+    conf: '<b>Confluence.</b> Every Nifty 500 stock that qualifies for two or more strategies at once, out of eight: System 1 (fresh buy / in trend), System 2 (triggered / above RP), System 3 (triggered / setup), Grandfather–Father–Son (in zone), Bullish Rocket, Pin Point Bottom, Multi-Bagger Star, and the all-time-high breakout screener. The RSI-based ones update live. Some pairs can never meet (System 3 and MBS need a monthly RSI near 40, the others above 60), so 5 of 8 is about the practical maximum.',
     journal: '<b>Trade journal.</b> Entry date · entry · SL · risk per share · risk per trade · qty · exit price · exit date · P&L. Open trades show live P&L and rule alerts: stop hit, target reached (move the SL up), System-1 exit (weekly close below 20 SMA) and pyramid (SMA has reached your entry).',
     sectors: '<b>Sector strength (top-down filter).</b> Median 13-week and 4-week return of each Nifty 500 industry. System 1 says to start from the strongest sectors.',
   };
@@ -210,10 +250,63 @@
     s2: [['all', 'All'], ['triggered', 'Triggered'], ['breakout', 'Above RP'], ['approaching', 'Approaching'], ['extended', 'Resolved earlier']],
     s3: [['all', 'All'], ['triggered', 'Triggered'], ['setup', 'Setup'], ['extended', 'Extended']],
     gfs: [['in', 'In zone (38–42)'], ['near', 'Near (35–45)'], ['all', 'All candidates']],
+    rocket: [['hit', 'Qualifies now'], ['all', 'Watchlist']],
+    pinpoint: [['hit', 'Qualifies now'], ['all', 'Watchlist']],
+    mbs: [['hit', 'Qualifies now'], ['all', 'Watchlist']],
+    conf: [['4', '4 or more'], ['3', '3 or more'], ['2', '2 or more']],
     journal: [['all', 'All'], ['open', 'Open'], ['closed', 'Closed']],
     sectors: [],
   };
-  const stockCell = (r) => `${r.symbol}<span class="nm">${r.name}</span>`;
+  const fnoBadge = (r) => r.fno ? ' <span class="badge fno" title="Has stock futures: in the Chartink futures segment">F&amp;O</span>' : '';
+  const stockCell = (r) => `${r.symbol}${state.tab && (SCAN_KEYS.includes(state.tab) || state.tab === 'conf') ? fnoBadge(r) : ''}<span class="nm">${r.name}</span>`;
+  const rsiCell = (v, ok) => v == null ? '—' : `<span class="${ok ? 'ok' : 'no'}">${fmt(v, 1)}</span>`;
+  const STRATS = [['s1', 'System 1'], ['s2', 'System 2'], ['s3', 'System 3'], ['gfs', 'GFS'], ['rocket', 'Rocket'], ['pinpoint', 'Pin Point'], ['mbs', 'MBS'], ['ath', 'ATH breakout']];
+  function confluenceRows() {
+    const d = state.data; const map = new Map();
+    const put = (r, k, live) => {
+      let e = map.get(r.symbol);
+      if (!e) {
+        e = { symbol: r.symbol, name: r.name, isin: r.isin, token: r.token || r.isin, industry: r.industry, sector_rank: r.sector_rank,
+              last_close: r.last_close, prev_close: r.prev_close, last_date: r.last_date, pct_from_ath: r.pct_from_ath, fno: r.fno, src: r, hits: [], live: false };
+        map.set(r.symbol, e);
+      }
+      if (live) e.live = true;
+      if (r.rsi_state && !e.src.rsi_state) e.src = r;
+      if (k && !e.hits.includes(k)) e.hits.push(k);
+    };
+    (d.system1 || []).forEach(r => put(r, (r.state === 'buy' || r.state === 'trend') ? 's1' : null));
+    (d.system2 || []).forEach(r => put(r, (r.status === 'triggered' || r.status === 'breakout') ? 's2' : null));
+    (d.system3 || []).forEach(r => put(r, (r.status === 'triggered' || r.status === 'setup') ? 's3' : null));
+    (d.gfs || []).forEach(r => put(r, gfsZone(r) === 'in' ? 'gfs' : null, true));
+    (d.rsi_watch || []).forEach(r => { put(r, null, true); SCAN_KEYS.forEach(k => { if (scanHit(r, k)) put(r, k); }); });
+    (d.ath_breakouts || []).forEach(r => put(r, 'ath'));
+    const order = Object.fromEntries(STRATS.map(([k], i) => [k, i]));
+    return [...map.values()].filter(e => e.hits.length > 0 || e.live).map(e => { e.hits.sort((a, b) => order[a] - order[b]); return e; });
+  }
+  function scanCols(key) {
+    const head = [
+      { key: 'symbol', label: 'Stock', render: stockCell },
+      { key: 'status', label: 'Status', render: r => scanHit(r, key) ? '<span class="badge hit">Qualifies now</span>' : '<span class="badge watch">Watching</span>', get: r => scanHit(r, key) ? 0 : 1 },
+      { key: 'ltp', label: 'LTP', num: true, render: ltpCell, get: livePx },
+      { key: 'chg', label: 'Day %', num: true, render: chgCell, get: r => (state.quotes[r.token] || {}).change_pct ?? -999 },
+    ];
+    const tail = [
+      { key: 'pct_from_ath', label: 'From ATH', num: true, render: r => pct(r.pct_from_ath) },
+      { key: 'sector_rank', label: 'Sector', render: sectorCell },
+    ];
+    const c = (i) => (r) => scanChecks(r)[key][i];
+    const mid = key === 'mbs' ? [
+      { key: 'mprev', label: 'Monthly RSI 1 month ago (< 39)', num: true, render: r => rsiCell(scanChecks(r).m.prev, c(0)(r)), get: r => scanChecks(r).m.prev },
+      { key: 'mnow', label: 'Monthly RSI now (> 41)', num: true, render: r => rsiCell(scanChecks(r).m.cur, c(1)(r)), get: r => scanChecks(r).m.cur },
+      { key: 'q', label: 'Quarterly RSI (> 60)', num: true, render: r => rsiCell(scanChecks(r).q.cur, c(2)(r)), get: r => scanChecks(r).q.cur },
+    ] : [
+      { key: 'mnow', label: 'Monthly RSI (> 60)', num: true, render: r => rsiCell(scanChecks(r).m.cur, c(0)(r)), get: r => scanChecks(r).m.cur },
+      { key: 'w', label: 'Weekly RSI (> 60)', num: true, render: r => rsiCell(scanChecks(r).w.cur, c(1)(r)), get: r => scanChecks(r).w.cur },
+      { key: 'dprev', label: key === 'rocket' ? 'Daily RSI 1 day ago (≤ 60)' : 'Daily RSI 1 day ago (< 40)', num: true, render: r => rsiCell(scanChecks(r).d.prev, c(2)(r)), get: r => scanChecks(r).d.prev },
+      { key: 'dnow', label: key === 'rocket' ? 'Daily RSI now (> 60)' : 'Daily RSI now (> 40)', num: true, render: r => `<b>${rsiCell(scanChecks(r).d.cur, c(3)(r))}</b>`, get: r => scanChecks(r).d.cur },
+    ];
+    return [...head, ...mid, ...tail];
+  }
   const ltpCell = (r) => { const q = state.quotes[r.token]; return fmt(q ? q.ltp : r.last_close); };
   const chgCell = (r) => { const q = state.quotes[r.token]; return q && q.change_pct != null ? `<span class="${cls(q.change_pct)}">${pct(q.change_pct, 2)}</span>` : '—'; };
   const sectorCell = (r) => `${r.industry}<span class="nm">rank ${r.sector_rank ?? '—'} of ${(state.data.sectors || []).length}</span>`;
@@ -269,6 +362,18 @@
       { key: 'pct_from_ath', label: 'From ATH', num: true, render: r => pct(r.pct_from_ath) },
       { key: 'sector_rank', label: 'Sector', render: sectorCell },
     ],
+    rocket: scanCols('rocket'),
+    pinpoint: scanCols('pinpoint'),
+    mbs: scanCols('mbs'),
+    conf: [
+      { key: 'symbol', label: 'Stock', render: stockCell },
+      { key: 'hits', label: 'Strategies hit', num: true, render: e => `<b>${e.hits.length}</b> <span class="nm">of ${STRATS.length}</span>`, get: e => e.hits.length },
+      { key: 'strats', label: 'Which', render: e => e.hits.map(k => `<span class="sbadge s-${k}">${STRATS.find(s => s[0] === k)[1]}</span>`).join(' ') },
+      { key: 'ltp', label: 'LTP', num: true, render: ltpCell, get: livePx },
+      { key: 'chg', label: 'Day %', num: true, render: chgCell, get: r => (state.quotes[r.token] || {}).change_pct ?? -999 },
+      { key: 'pct_from_ath', label: 'From ATH', num: true, render: r => pct(r.pct_from_ath) },
+      { key: 'sector_rank', label: 'Sector', render: sectorCell },
+    ],
     journal: [
       { key: 'symbol', label: 'Stock', render: t => `${t.symbol}<span class="nm">System ${t.system}</span>` },
       { key: 'status', label: 'Status', render: t => `<span class="badge ${t.status}">${t.status}</span>` },
@@ -313,17 +418,28 @@
     const d = state.data; if (!d) return [];
     if (state.tab === 'journal') return state.journal;
     if (state.tab === 'sectors') return d.sectors || [];
+    if (SCAN_KEYS.includes(state.tab)) return (d.rsi_watch || []).filter(r => r.watch.includes(state.tab) && (!state.fnoOnly || r.fno));
+    if (state.tab === 'conf') return confluenceRows().filter(e => e.hits.length >= 2 || e.live);
     return d[{ s1: 'system1', s2: 'system2', s3: 'system3', gfs: 'gfs' }[state.tab]] || [];
   }
-  const keyOf = (r) => state.tab === 'journal' ? r.status : state.tab === 's1' ? r.state : state.tab === 'gfs' ? gfsZone(r) : r.status;
+  const keyOf = (r) => state.tab === 'journal' ? r.status : state.tab === 's1' ? r.state : state.tab === 'gfs' ? gfsZone(r)
+    : SCAN_KEYS.includes(state.tab) ? (scanHit(r, state.tab) ? 'hit' : 'watch') : r.status;
   function currentRows() {
     let rows = rowsForTab();
     const q = $('f-search').value.trim().toLowerCase(), sec = $('f-sector').value;
     if (state.tab === 'journal') return rows.filter(t => (state.chip === 'all' || t.status === state.chip) && (!q || t.symbol.toLowerCase().includes(q)));
     if (state.tab === 'sectors') return rows;
-    return rows.filter(r => (state.chip === 'all' || keyOf(r) === state.chip) && (!sec || r.industry === sec) && (!q || r.symbol.toLowerCase().includes(q) || r.name.toLowerCase().includes(q)));
+    const match = (r) => (!sec || r.industry === sec) && (!q || r.symbol.toLowerCase().includes(q) || (r.name || '').toLowerCase().includes(q));
+    if (state.tab === 'conf') { const n = +state.chip || 2; return rows.filter(e => e.hits.length >= n && match(e)); }
+    return rows.filter(r => (state.chip === 'all' || keyOf(r) === state.chip) && match(r));
   }
   function sorted(rows) {
+    if (!state.sort && SCAN_KEYS.includes(state.tab)) {
+      // qualifying first, then the strongest relevant RSI (daily for Rocket/Pin Point, monthly for MBS)
+      const tf = state.tab === 'mbs' ? 'm' : 'd';
+      return rows.slice().sort((a, b) => (scanHit(b, state.tab) - scanHit(a, state.tab)) || ((scanChecks(b)[tf].cur ?? 0) - (scanChecks(a)[tf].cur ?? 0)));
+    }
+    if (!state.sort && state.tab === 'conf') return rows.slice().sort((a, b) => (b.hits.length - a.hits.length) || a.symbol.localeCompare(b.symbol));
     if (!state.sort) return rows;
     const col = COLS[state.tab].find(c => c.key === state.sort.key); if (!col) return rows;
     const get = col.get || ((r) => r[col.key]);
@@ -332,11 +448,16 @@
   function render() {
     if (!state.data) return;
     $('rules').innerHTML = RULES[state.tab];
-    const counts = {}; rowsForTab().forEach(r => { const k = keyOf(r); counts[k] = (counts[k] || 0) + 1; });
+    const all = rowsForTab();
+    const counts = {};
+    if (state.tab === 'conf') CHIPS.conf.forEach(([k]) => { counts[k] = all.filter(e => e.hits.length >= +k).length; });
+    else all.forEach(r => { const k = keyOf(r); counts[k] = (counts[k] || 0) + 1; });
     if (state.tab === 'gfs' && !state.sort) state.sort = { key: 'dist', dir: 1 };
-    $('chips').innerHTML = CHIPS[state.tab].map(([k, l]) => `<span class="chip ${state.chip === k ? 'active' : ''}" data-chip="${k}">${l}<span class="n">${k === 'all' ? rowsForTab().length : (counts[k] || 0)}</span></span>`).join('');
+    $('chips').innerHTML = CHIPS[state.tab].map(([k, l]) => `<span class="chip ${state.chip === k ? 'active' : ''}" data-chip="${k}">${l}<span class="n">${k === 'all' ? all.length : (counts[k] || 0)}</span></span>`).join('');
     $('chips').querySelectorAll('.chip').forEach(c => c.onclick = () => { state.chip = c.dataset.chip; render(); });
     $('f-sector').parentElement.classList.toggle('hidden', state.tab === 'journal' || state.tab === 'sectors');
+    $('fno-wrap').classList.toggle('hidden', !(SCAN_KEYS.includes(state.tab) || state.tab === 'conf'));
+    renderCounts();
     renderTiles();
     const cols = COLS[state.tab];
     $('grid-head').innerHTML = '<tr>' + cols.map(c => `<th class="${c.num ? 'num' : ''}" data-key="${c.key}">${typeof c.label === 'function' ? c.label() : c.label}${state.sort && state.sort.key === c.key ? `<span class="arrow">${state.sort.dir > 0 ? '▲' : '▼'}</span>` : ''}</th>`).join('') + '</tr>';
@@ -345,6 +466,12 @@
     $('empty').classList.toggle('hidden', rows.length > 0);
     $('empty').textContent = state.tab === 'gfs' && state.chip !== 'all'
       ? 'No stock is in this zone right now. The "All candidates" chip ranks every stock with monthly and weekly RSI above 60 by how close its daily RSI is to 40 — live.'
+      : SCAN_KEYS.includes(state.tab) && state.chip === 'hit'
+      ? `No stock qualifies for ${SCAN_NAME[state.tab]} right now. The "Watchlist" chip shows the stocks close enough to qualify during the session; they are re-checked on every price refresh.`
+      : SCAN_KEYS.includes(state.tab)
+      ? `No stock is close to qualifying for ${SCAN_NAME[state.tab]} today${state.fnoOnly ? ' among F&O stocks' : ''}: ${state.tab === 'pinpoint' ? 'no stock with monthly and weekly RSI above 60 has a daily RSI below 40' : state.tab === 'mbs' ? 'no stock with a high quarterly RSI has a monthly RSI below 39' : 'no strong stock has a daily RSI just under 60'}. The list refills at the next scan.`
+      : state.tab === 'conf'
+      ? `No stock hits ${state.chip} or more strategies right now. Try a lower chip.`
       : 'Nothing matches the current filters.';
     const id = (r) => r.id || r.symbol || r.industry;
     $('grid-body').innerHTML = rows.map(r => `<tr data-id="${id(r)}" class="${state.selected && state.selected.symbol === r.symbol && state.tab !== 'sectors' ? 'sel' : ''}">` + cols.map(c => `<td class="${c.num ? 'num' : ''}" data-col="${c.key}">${c.render(r)}</td>`).join('') + '</tr>').join('');
@@ -352,20 +479,27 @@
       if (ev.target.dataset.edit) { editTrade(state.journal.find(t => t.id === ev.target.dataset.edit)); return; }
       const r = rows.find(x => id(x) === tr.dataset.id); if (!r || state.tab === 'sectors') return;
       if (state.tab === 'journal') { const sig = findSignal(r.symbol); select(sig || { symbol: r.symbol, name: r.name || r.symbol, token: r.isin, isin: r.isin, last_close: r.entry, _journal: r, plan: { entry: r.entry, sl: r.sl } }); }
-      else select(r);
+      else select(state.tab === 'conf' ? r.src : r);
     });
   }
-  function findSignal(symbol) { for (const k of ['system1', 'system2', 'system3', 'gfs']) { const r = (state.data[k] || []).find(x => x.symbol === symbol); if (r) return r; } return null; }
+  function renderCounts() {
+    const d = state.data; if (!d) return;
+    $('n-gfs').textContent = (d.gfs || []).filter(r => gfsZone(r) === 'in').length;
+    SCAN_KEYS.forEach(k => { $('n-' + k).textContent = (d.rsi_watch || []).filter(r => scanHit(r, k)).length; });
+    $('n-conf').textContent = confluenceRows().filter(e => e.hits.length >= 2).length;
+  }
+  function findSignal(symbol) { for (const k of ['rsi_watch', 'system1', 'system2', 'system3', 'gfs']) { const r = (state.data[k] || []).find(x => x.symbol === symbol); if (r) return r; } return null; }
   function patchRows(changed) {
     const rows = currentRows(); const cols = COLS[state.tab]; if (state.tab === 'sectors') return;
     const byId = {}; rows.forEach(r => byId[r.id || r.symbol] = r);
-    const live = new Set(['ltp', 'chg', 'above_sma', 'vs_rp', 'to_entry', 'pnl', 'pnlp', 'alerts', 'zone', 'rsi_m', 'rsi_w', 'rsi_d', 'dist']);
+    const live = new Set(['ltp', 'chg', 'above_sma', 'vs_rp', 'to_entry', 'pnl', 'pnlp', 'alerts', 'zone', 'rsi_m', 'rsi_w', 'rsi_d', 'dist',
+                          'status', 'mprev', 'mnow', 'q', 'w', 'dprev', 'dnow', 'hits', 'strats']);
     $('grid-body').querySelectorAll('tr').forEach(tr => {
       const r = byId[tr.dataset.id]; if (!r || !changed.has(r.token || r.isin)) return;
       tr.querySelectorAll('td').forEach(td => { const c = cols.find(k => k.key === td.dataset.col); if (c && live.has(c.key)) td.innerHTML = c.render(r); });
       tr.classList.remove('flash'); void tr.offsetWidth; tr.classList.add('flash');
     });
-    if (state.tab === 'journal' || state.tab === 'gfs') renderTiles();
+    if (state.tab === 'journal' || LIVE_TABS.has(state.tab)) renderTiles();
   }
   function renderTiles() {
     const d = state.data; let tiles = [];
@@ -373,6 +507,18 @@
     else if (state.tab === 's2') { const s = d.system2; tiles = [['Triggered', s.filter(r => r.status === 'triggered').length, 'crossed RP + 4% within 8 weeks'], ['Above RP', s.filter(r => r.status === 'breakout').length, 'waiting for the +4% filter'], ['Approaching', s.filter(r => r.status === 'approaching').length, 'within 20% below a 5-year-old neckline'], ['Resolved earlier', s.filter(r => r.status === 'extended').length, 'broke out more than 8 weeks ago — shows what the system produces']]; }
     else if (state.tab === 's3') { const s = d.system3; tiles = [['Triggered', s.filter(r => r.status === 'triggered').length, 'price crossed the signal high'], ['Setups', s.filter(r => r.status === 'setup').length, 'signal candle formed, waiting'], ['Asymmetric', s.filter(r => r.plan.rr_target2 >= 10).length, '≥ 1:10 to the monthly swing high'], ['Monthly RSI 40–50', s.length, 'of ' + d.scanned + ' scanned']]; }
     else if (state.tab === 'gfs') { const g = d.gfs || []; const zones = g.map(gfsZone); const withQ = g.filter(r => state.quotes[r.token]).length; tiles = [['In zone now', zones.filter(z => z === 'in').length, 'daily RSI 38–42 with monthly and weekly above 60'], ['Near the zone', zones.filter(z => z === 'near').length, 'daily RSI 35–45, watch it drift'], ['Candidates', g.length, 'grandfather and father above 60 at the last scan'], ['Live', withQ ? `${withQ}/${g.length}` : '—', 'with a price in this session']]; }
+    else if (SCAN_KEYS.includes(state.tab)) {
+      const k = state.tab, w = rowsForTab(), hit = w.filter(r => scanHit(r, k)).length, withQ = w.filter(r => state.quotes[r.token]).length;
+      tiles = [['Qualifies now', hit, 'all conditions met on live RSIs'], ['Watchlist', w.length, 'close enough to qualify this session'],
+               ['Universe', state.fnoOnly ? 'F&O only' : 'Nifty 500', state.fnoOnly ? 'futures segment, as in the Chartink scan' : 'F&O filter off'],
+               ['Live', withQ ? `${withQ}/${w.length}` : '—', 'with a price in this session']];
+    }
+    else if (state.tab === 'conf') {
+      const c = rowsForTab(), at = (n) => c.filter(e => e.hits.length >= n).length;
+      const top = c.reduce((m, e) => Math.max(m, e.hits.length), 0);
+      tiles = [['4+ strategies', at(4), 'the strongest confluence'], ['3+ strategies', at(3), ''], ['2+ strategies', at(2), ''],
+               ['Most hits', top ? `${top} of ${STRATS.length}` : '—', 'by any single stock right now']];
+    }
     else if (state.tab === 'journal') { const o = state.journal.filter(t => t.status !== 'closed'), c = state.journal.filter(t => t.status === 'closed'); const open = o.reduce((a, t) => a + pnl(t), 0), realised = c.reduce((a, t) => a + pnl(t), 0); const risk = o.reduce((a, t) => a + (t.entry - t.sl) * t.qty, 0); tiles = [['Open trades', o.length, `${inr(o.reduce((a, t) => a + t.entry * t.qty, 0))} invested`], ['Open P&L', `<span class="${cls(open)}">${inr(open)}</span>`, 'at the latest price'], ['Realised P&L', `<span class="${cls(realised)}">${inr(realised)}</span>`, `${c.length} closed`], ['Risk on table', inr(risk), `${(risk / state.settings.capital * 100).toFixed(1)}% of capital`]]; }
     else { tiles = [['Strongest sector', (d.sectors[0] || {}).industry || '—', pct((d.sectors[0] || {}).ret_13w) + ' over 13 weeks'], ['Weakest sector', (d.sectors[d.sectors.length - 1] || {}).industry || '—', pct((d.sectors[d.sectors.length - 1] || {}).ret_13w) + ' over 13 weeks']]; }
     $('tiles').innerHTML = tiles.map(([k, v, s]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('');
@@ -395,8 +541,15 @@
     $('grid-body').querySelectorAll('tr').forEach(tr => tr.classList.toggle('sel', tr.dataset.id === r.symbol));
     $('detail-empty').classList.add('hidden'); $('detail-body').classList.remove('hidden');
     $('d-symbol').textContent = r.symbol; $('d-name').textContent = `${r.name}${r.industry ? ' · ' + r.industry : ''}`;
-    const st = r.zone ? gfsZone(r) : (r.state || r.status || (r._journal ? 'open' : '')); const b = $('d-status'); b.textContent = r.zone ? { in: 'In zone', near: 'Near zone', out: 'Out of zone' }[st] : st; b.className = 'badge ' + st;
-    if (r.zone && state.tf !== 'D') { state.tf = 'D'; document.querySelectorAll('.seg').forEach(x => x.classList.toggle('active', x.dataset.tf === 'D')); }
+    const b = $('d-status');
+    if (r.watch) {
+      const hits = SCAN_KEYS.filter(k => scanHit(r, k));
+      b.textContent = hits.length ? hits.map(k => SCAN_NAME[k]).join(' · ') : 'Watching'; b.className = 'badge ' + (hits.length ? 'hit' : 'watch');
+    } else {
+      const st = r.zone ? gfsZone(r) : (r.state || r.status || (r._journal ? 'open' : '')); b.textContent = r.zone ? { in: 'In zone', near: 'Near zone', out: 'Out of zone' }[st] : st; b.className = 'badge ' + st;
+    }
+    const wantTf = r.watch ? (state.tab === 'mbs' ? 'M' : 'D') : r.zone ? 'D' : null;
+    if (wantTf && state.tf !== wantTf) { state.tf = wantTf; document.querySelectorAll('.seg').forEach(x => x.classList.toggle('active', x.dataset.tf === wantTf)); }
     renderDetailPrice(); renderPlan(r); await drawChart(r);
   }
   function renderDetailPrice() {
@@ -405,18 +558,35 @@
     const when = q && q.ts ? ` · ${q.ts.slice(5, 10)} ${q.ts.slice(11, 16)}` : '';
     $('d-chg').innerHTML = q ? `<span class="${cls(q.change_pct)}">${pct(q.change_pct, 2)}</span> vs prev close ${fmt(q.prev_close)}${when}<br>O ${fmt(q.open)} H ${fmt(q.high)} L ${fmt(q.low)}` : `last close ${r.last_date || ''}`;
   }
-  function sysOf(r) { return r.zone ? 4 : r.state ? 1 : r.rp ? 2 : r.signal_date ? 3 : (r._journal ? +r._journal.system : 1); }
+  function sysOf(r) { return r.watch ? 5 : r.zone ? 4 : r.state ? 1 : r.rp ? 2 : r.signal_date ? 3 : (r._journal ? +r._journal.system : 1); }
   function renderPlan(r) {
     const sys = sysOf(r); const p = r.plan || {}; const px = livePx(r);
-    const entry = (sys === 1 || sys === 4) ? px : p.entry; const sl = p.sl; const rps = entry - sl; const R = rpt();
+    const atPx = sys === 1 || sys === 4 || sys === 5;
+    const entry = atPx ? px : p.entry; const sl = (sys === 5 && state.tab === 'mbs') ? p.sl_monthly : p.sl; const rps = entry - sl; const R = rpt();
     const qty = rps > 0 ? Math.floor(R / rps) : 0; const invest = qty * entry;
     const kv = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
-    let html = `<h4>Trade plan · ${sys === 4 ? 'Grandfather–Father–Son' : 'System ' + sys}</h4><div class="kv">` +
-      kv((sys === 1 || sys === 4) ? 'Entry (current price)' : 'Entry', inr(entry)) + kv('Stop loss', inr(sl)) + kv('Risk per share', fmt(rps)) +
+    const title = sys === 5 ? (SCAN_KEYS.includes(state.tab) ? SCAN_NAME[state.tab] : 'Chartink RSI scans') : sys === 4 ? 'Grandfather–Father–Son' : 'System ' + sys;
+    let html = `<h4>Trade plan · ${title}</h4><div class="kv">` +
+      kv(atPx ? 'Entry (current price)' : 'Entry', inr(entry)) + kv('Stop loss', inr(sl)) + kv('Risk per share', fmt(rps)) +
       kv('Risk per trade', inr(R)) + kv('Qty', qty ? qty.toLocaleString('en-IN') : '—') + kv('Investment', `${inr(invest)}<span class="nm">${(invest / state.settings.capital * 100).toFixed(1)}% of capital</span>`) + '</div>';
     if (rps <= 0 || px < sl) html += `<div class="warn">Price is at or below the stop loss — do not buy.</div>`;
     let targets = [];
-    if (sys === 4) {
+    if (sys === 5) {
+      const c = scanChecks(r); const P = state.data.params || {};
+      const row = (label, now, ago) => `<tr><td>${label}</td><td class="num"><b>${fmt(now, 1)}</b></td><td class="num">${ago === undefined ? '' : fmt(ago, 1)}</td></tr>`;
+      html += `<table><thead><tr><th>RSI(14)</th><th class="num">Now (live)</th><th class="num">1 bar ago</th></tr></thead><tbody>` +
+        row('Quarterly', c.q.cur, c.q.prev) + row('Monthly', c.m.cur, c.m.prev) + row('Weekly', c.w.cur, c.w.prev) + row('Daily', c.d.cur, c.d.prev) + '</tbody></table>';
+      const verdict = (k) => {
+        const parts = c[k], names = k === 'mbs' ? ['monthly 1 month ago < 39', 'monthly now > 41', 'quarterly > 60']
+          : ['monthly > 60', 'weekly > 60', k === 'rocket' ? 'daily 1 day ago ≤ 60' : 'daily 1 day ago < 40', k === 'rocket' ? 'daily now > 60' : 'daily now > 40'];
+        const all = parts.every(Boolean) && (!state.fnoOnly || r.fno);
+        return `<tr><td>${SCAN_NAME[k]}</td><td>${all ? '<b class="ok">qualifies ✓</b>' : 'no'}</td><td>${parts.map((ok, i) => `<span class="${ok ? 'ok' : 'no'}">${names[i]} ${ok ? '✓' : '✗'}</span>`).join(' · ')}</td></tr>`;
+      };
+      html += `<table><tbody>${SCAN_KEYS.map(verdict).join('')}</tbody></table>`;
+      html += `<div class="note">${r.fno ? 'F&amp;O stock (in the Chartink futures segment).' : '<b>Not an F&amp;O stock</b>, so the Chartink scans would not list it' + (state.fnoOnly ? '.' : ' (shown because the F&amp;O filter is off).')} ` +
+        `Suggested only — the scans give no exits: SL = ${state.tab === 'mbs' ? 'low of the last two monthly bars' : (P.gfs_sl_days ?? 10) + '-day low'} ${fmt(sl)}, target 1 = 1:3 at ${fmt(entry + 3 * rps)}. ${r.pct_from_ath > -5 ? 'Near its all-time high.' : `${pct(r.pct_from_ath)} from its all-time high.`} Sector rank ${r.sector_rank ?? '—'}.</div>`;
+      targets = [entry + 3 * rps];
+    } else if (sys === 4) {
       const m = liveRsi(r, 'M'), w = liveRsi(r, 'W'), d = liveRsi(r, 'D');
       html += `<table><thead><tr><th>Timeframe</th><th class="num">RSI now</th><th class="num">At scan</th><th>Rule</th></tr></thead><tbody>` +
         `<tr><td>Grandfather · monthly</td><td class="num">${fmt(m, 1)}</td><td class="num">${fmt(r.rsi_m, 1)}</td><td>${m > 60 ? 'above 60 ✓' : 'below 60 ✗'}</td></tr>` +
@@ -456,13 +626,13 @@
     }
     const bars = (h && h[state.tf]) || [];
     state.series.candles.setData(bars.map(c => ({ time: c[0], open: c[1], high: c[2], low: c[3], close: c[4] })));
-    state.series.sma.setData(state.tf === 'D' ? [] : bars.filter(c => c[7] != null).map(c => ({ time: c[0], value: c[7] })));
-    state.series.rsi.setData(state.tf === 'D' ? [] : bars.filter(c => c[6] != null).map(c => ({ time: c[0], value: c[6] })));
-    $('rsi-chart').style.display = state.tf === 'D' ? 'none' : '';
+    state.series.sma.setData(bars.filter(c => c[7] != null).map(c => ({ time: c[0], value: c[7] })));
+    state.series.rsi.setData(bars.filter(c => c[6] != null).map(c => ({ time: c[0], value: c[6] })));
+    $('rsi-chart').style.display = bars.some(c => c[6] != null) ? '' : 'none';
     for (const l of (state._lines || [])) state.series.candles.removePriceLine(l); state._lines = [];
     const add = (price, title) => price && state._lines.push(state.series.candles.createPriceLine({ price, color: cssVar('--series-7'), lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title }));
     const p = r.plan || {}; const sys = sysOf(r);
-    if (sys === 1 || sys === 4) { add(p.sl, 'SL'); } else if (sys === 2) { add(r.rp, 'RP'); add(p.entry, 'entry'); add(p.sl, 'SL'); (p.level1 || []).forEach((t, i) => add(t, `T${i + 1}`)); } else { add(p.entry, 'entry'); add(p.sl, 'SL'); add(p.target1, 'T1'); add(p.target2, 'T2'); }
+    if (sys === 5) { add(state.tab === 'mbs' ? p.sl_monthly : p.sl, 'SL'); } else if (sys === 1 || sys === 4) { add(p.sl, 'SL'); } else if (sys === 2) { add(r.rp, 'RP'); add(p.entry, 'entry'); add(p.sl, 'SL'); (p.level1 || []).forEach((t, i) => add(t, `T${i + 1}`)); } else { add(p.entry, 'entry'); add(p.sl, 'SL'); add(p.target1, 'T1'); add(p.target2, 'T2'); }
     if (r._journal) { add(r._journal.entry, 'entry'); add(r._journal.sl, 'SL'); }
     const n = bars.length; const span = state.tf === 'M' ? 60 : state.tf === 'W' ? 80 : 180;
     state.chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - span), to: n + 2 });
@@ -498,10 +668,16 @@
   function setTab() { document.querySelectorAll('#tabs .tab').forEach(x => x.classList.toggle('active', x.dataset.tab === state.tab)); }
   document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => {
     state.tab = t.dataset.tab; state.sort = null;
-    // GFS: open on "in zone" when something is there, otherwise on the full ranked candidate list
-    state.chip = t.dataset.tab === 'gfs' ? ((state.data.gfs || []).some(r => gfsZone(r) === 'in') ? 'in' : 'all') : 'all';
+    // live tabs open on their "qualifies" view when something qualifies, otherwise on the full ranked list
+    const k = t.dataset.tab;
+    state.chip = k === 'gfs' ? ((state.data.gfs || []).some(r => gfsZone(r) === 'in') ? 'in' : 'all')
+      : SCAN_KEYS.includes(k) ? (rowsForTab().some(r => scanHit(r, k)) ? 'hit' : 'all')
+      : k === 'conf' ? '2' : 'all';
     setTab(); render(); if (STATIC) pollUpstox();
   });
+  try { state.fnoOnly = localStorage.getItem('malkan.fnoOnly') !== '0'; } catch { state.fnoOnly = true; }
+  $('f-fno').checked = state.fnoOnly;
+  $('f-fno').onchange = () => { state.fnoOnly = $('f-fno').checked; try { localStorage.setItem('malkan.fnoOnly', state.fnoOnly ? '1' : '0'); } catch {} ; render(); if (state.selected) renderPlan(state.selected); };
   document.querySelectorAll('.seg').forEach(s => s.onclick = () => { document.querySelectorAll('.seg').forEach(x => x.classList.remove('active')); s.classList.add('active'); state.tf = s.dataset.tf; if (state.selected) drawChart(state.selected); });
   $('f-search').oninput = render; $('f-sector').onchange = render;
   $('refresh-btn').onclick = () => STATIC ? pollUpstox() : loadStatus();

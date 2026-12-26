@@ -19,6 +19,7 @@ if not exist "%PY%" (
 )
 if "%1"=="test" (
   "%PY%" -m tests.test_screener
+  "%PY%" -m tests.test_rsi_scans
   goto :eof
 )
 if "%1"=="" (

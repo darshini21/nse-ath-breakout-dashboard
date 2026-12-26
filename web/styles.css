@@ -160,6 +160,16 @@ td .nm { color: var(--muted); font-size: 12px; display: block; max-width: 220px;
 .badge.approaching { color: var(--muted); }
 .badge.open { color: var(--series-1); } .badge.closed { color: var(--muted); }
 .badge.in { color: var(--up); border-color: var(--up); } .badge.near { color: var(--series-2); border-color: var(--series-2); } .badge.out { color: var(--muted); }
+.badge.hit { color: var(--up); border-color: var(--up); } .badge.watch { color: var(--muted); }
+.badge.fno { font-size: 10px; font-weight: 600; padding: 0 4px; color: var(--text-2); vertical-align: 1px; }
+td .ok, .plan .ok { color: var(--up); } td .no { color: var(--muted); } .plan .no { color: var(--muted); }
+.sbadge { display: inline-block; font-size: 11px; border-radius: 6px; padding: 1px 6px; margin: 1px 2px 1px 0; border: 1px solid var(--border); background: var(--surface); color: var(--text); white-space: nowrap; }
+.sbadge.s-s1, .sbadge.s-s2, .sbadge.s-s3 { border-color: var(--series-1); }
+.sbadge.s-gfs, .sbadge.s-rocket, .sbadge.s-pinpoint, .sbadge.s-mbs { border-color: var(--up); }
+.sbadge.s-ath { border-color: var(--series-2); }
+.filters label.chk { flex-direction: row; align-items: center; gap: 6px; color: var(--text); font-size: 13px; }
+.filters label.chk input { min-width: 0; }
+.tabs.big .tab.conf { font-weight: 600; }
 .sw.sma { background: var(--series-2); } .sw.lvl { background: var(--series-7); }
 .chart.rsi { height: 120px; margin-top: 4px; }
 .plan { margin-top: 12px; border-top: 1px solid var(--grid); padding-top: 10px; font-size: 13px; }

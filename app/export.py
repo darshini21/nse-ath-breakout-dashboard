@@ -69,7 +69,8 @@ def build():
         (SITE / "data" / "malkan.json").write_text(json.dumps(mk, separators=(",", ":")))
         (SITE / "data" / "mhist").mkdir(exist_ok=True)
         p = MalkanParams.from_dict(mk.get("params", {}))
-        syms = {r["symbol"] for k in ("system1", "system2", "system3", "gfs") for r in mk.get(k, [])}
+        syms = {r["symbol"] for k in ("system1", "system2", "system3", "gfs", "rsi_watch") for r in mk.get(k, [])}
+        from .monthly import monthly_bars
 
         def pack(bars, ind):
             b = bars.copy()
@@ -89,7 +90,9 @@ def build():
             if df is None or df.empty:
                 continue
             cut = df["date"].iloc[-1] - pd.Timedelta(days=366)
-            payload = {"symbol": sym, "W": pack(tw(df), True), "M": pack(to_monthly(df), True), "D": pack(df[df["date"] >= cut], False)}
+            cut_s = cut.strftime("%Y-%m-%d")   # daily RSI/SMA are computed on full history, then trimmed to a year
+            payload = {"symbol": sym, "W": pack(tw(df), True), "M": pack(monthly_bars(sym, df), True),
+                       "D": [x for x in pack(df, True) if x[0] >= cut_s]}
             (SITE / "data" / "mhist" / f"{sym}.json").write_text(json.dumps(payload, separators=(",", ":")))
         print(f"Malkan page: {len(syms)} stocks with charts")
 

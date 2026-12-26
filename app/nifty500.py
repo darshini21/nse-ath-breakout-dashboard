@@ -40,6 +40,35 @@ def build_nifty500(refresh: bool = False) -> pd.DataFrame:
     return df
 
 
+FNO_CSV = C.DATA / "fno.csv"
+UPSTOX_MASTER_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+
+
+def build_fno() -> set[str]:
+    """Stocks with futures on NSE (the Chartink 'futures segment'), from Upstox's instrument file."""
+    import gzip, io, json
+    r = requests.get(UPSTOX_MASTER_URL, timeout=180)
+    r.raise_for_status()
+    rows = json.load(gzip.open(io.BytesIO(r.content)))
+    fut = {}
+    for d in rows:
+        if d.get("segment") == "NSE_FO" and d.get("instrument_type") == "FUT" and (d.get("underlying_type") or "") == "EQUITY":
+            fut[d.get("underlying_symbol") or d.get("asset_symbol")] = d.get("lot_size")
+    pd.DataFrame(sorted(fut.items()), columns=["symbol", "lot_size"]).to_csv(FNO_CSV, index=False)
+    print(f"F&O stocks: {len(fut)}")
+    return set(fut)
+
+
+def load_fno() -> set[str]:
+    if not FNO_CSV.exists():
+        try:
+            return build_fno()
+        except Exception as e:
+            print(f"F&O list unavailable: {e}")
+            return set()
+    return set(pd.read_csv(FNO_CSV)["symbol"].astype(str))
+
+
 def load_nifty500() -> pd.DataFrame:
     if not NIFTY500_CSV.exists():
         return build_nifty500()

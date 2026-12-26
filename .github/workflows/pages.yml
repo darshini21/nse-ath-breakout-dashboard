@@ -39,6 +39,14 @@ jobs:
           restore-keys: |
             history-
 
+      # Long monthly history (from 2000) for monthly/quarterly RSI; refreshed every 30 days.
+      - uses: actions/cache@v4
+        with:
+          path: data/monthly
+          key: monthly-${{ github.run_id }}
+          restore-keys: |
+            monthly-
+
       - name: Build universe, update history, run the screen, export the site
         env:
           UPSTOX_REQ_PER_SEC: "3"

@@ -115,9 +115,24 @@ A second page implements the three systems from the Malkansview class notes on t
 
 | Grandfather–Father–Son | monthly RSI(14) > 60, weekly RSI(14) > 60, daily RSI(14) within ±2 of 40 (±5 = "near") | current price (suggested) | 10-day low (suggested) | 1:3 (suggested) — the notes give no rules for this setup |
 
-The Grandfather–Father–Son tab is live in a stronger sense: the scan stores each
-timeframe's Wilder averages, and the page rolls the monthly, weekly and daily RSI forward
-with every 1-minute price, so stocks move into and out of the 38–42 zone during the session.
+| Bullish Rocket (Chartink) | monthly RSI > 60, weekly RSI > 60, daily RSI crosses above 60 (≤ 60 a day ago, > 60 now) | current price (suggested) | 10-day low (suggested) | 1:3 (suggested) |
+| Pin Point Bottom Entry (Chartink) | monthly RSI > 60, weekly RSI > 60, daily RSI < 40 a day ago and > 40 now | current price (suggested) | 10-day low (suggested) | 1:3 (suggested) |
+| Multi-Bagger Star (Chartink) | monthly RSI < 39 a month ago, monthly RSI > 41 now, quarterly RSI > 60 | current price (suggested) | low of the last two monthly bars (suggested) | 1:3 (suggested) |
+
+The three Chartink scans run on the futures segment; the page has an "F&O stocks only" toggle
+(on by default, list from Upstox's instrument file). The **Confluence** tab lists every stock
+that hits two or more of the eight strategies at once (Systems 1–3, Grandfather–Father–Son, the
+three Chartink scans and the all-time-high breakout screener).
+
+The RSI-based tabs are live in a stronger sense: the scan stores each timeframe's Wilder
+averages, and the page rolls the quarterly, monthly, weekly and daily RSI forward with every
+1-minute price, so stocks move into and out of each scan during the session. Monthly and
+quarterly RSI use Upstox monthly candles back to 2000 (`data/monthly/`, refreshed monthly) so
+they have enough history to agree with charting sites; System 2 keeps its 10-year monthly bars.
+
+**Data hygiene.** Upstox back-adjusts history for splits and bonuses. Every history update
+re-fetches a 10-day overlap and re-downloads a stock in full when the overlap disagrees or a
+recent one-day move exceeds 40 % — the signature of an unadjusted 1:1 bonus.
 
 Position size = (capital × risk %) ÷ (entry − SL); capital and risk are set at the top of
 the page. The journal stores entry date, entry, SL, risk per share/trade, qty, exit and

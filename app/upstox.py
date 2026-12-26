@@ -107,6 +107,14 @@ def daily_candles(key: str, start: date, end: date) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True).sort_values("date").drop_duplicates("date", keep="last").reset_index(drop=True)
 
 
+def monthly_candles(key: str, start: date, end: date) -> pd.DataFrame:
+    """Monthly OHLCV (Upstox serves the whole range in one request; verified back to 2000).
+    Bars are dated the first of each month; the current month is included and partial."""
+    url = f"{BASE}/{urllib.parse.quote(key, safe='')}/months/1/{end:%Y-%m-%d}/{start:%Y-%m-%d}"
+    j = _get(url, timeout=60)
+    return _frame(((j or {}).get("data") or {}).get("candles") or [], daily=True)
+
+
 def intraday_candles(key: str, minutes: int = 1) -> pd.DataFrame:
     url = f"{BASE}/intraday/{urllib.parse.quote(key, safe='')}/minutes/{minutes}"
     j = _get(url, timeout=20)
