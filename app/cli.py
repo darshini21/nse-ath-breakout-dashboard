@@ -38,9 +38,13 @@ def main(argv=None):
     if a.cmd == "universe":
         from .universe import build_universe
         from .nifty500 import build_nifty500, build_fno
-        build_universe(refresh=a.refresh)
-        build_nifty500(refresh=a.refresh)
-        build_fno()
+        # each list falls back to the copy committed in the repo when its source refuses us
+        for name, fn in (("universe", lambda: build_universe(refresh=a.refresh)),
+                         ("Nifty 500", lambda: build_nifty500(refresh=a.refresh)), ("F&O", build_fno)):
+            try:
+                fn()
+            except Exception as e:
+                print(f"{name} list not refreshed ({e}); using the stored copy.", file=sys.stderr)
     elif a.cmd == "history":
         from .history import update_all
         from .nifty500 import load_nifty500

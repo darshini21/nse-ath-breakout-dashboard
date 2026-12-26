@@ -31,7 +31,12 @@ def ensure_raw_files(refresh: bool = False):
             },
         )
     if refresh or not sm.exists():
-        _download(C.SCRIP_MASTER_URL, sm)
+        # Angel One tokens are optional (only the local tick feed uses them), and since
+        # 2026-12-25 this file answers 403 to GitHub's runners: never let it stop a build.
+        try:
+            _download(C.SCRIP_MASTER_URL, sm)
+        except Exception as e:
+            print(f"Angel One scrip master unavailable ({e}); continuing without Angel tokens.")
     return eq, sm
 
 
@@ -59,19 +64,21 @@ def build_universe(refresh: bool = False) -> pd.DataFrame:
     cutoff = pd.Timestamp(date.today() - timedelta(days=365 * C.LISTING_YEARS))
     eq = eq[eq["listing_date"] >= cutoff].copy()
 
-    with open(sm_path, "r", encoding="utf-8") as f:
-        scrips = json.load(f)
+    scrips = []
+    if sm_path.exists():
+        with open(sm_path, "r", encoding="utf-8") as f:
+            scrips = json.load(f)
     rows = [
         {"symbol": s["name"], "token": str(s["token"]), "angel_symbol": s["symbol"]}
         for s in scrips
         if s.get("exch_seg") == "NSE" and str(s.get("symbol", "")).endswith("-EQ")
     ]
-    tokens = pd.DataFrame(rows).drop_duplicates("symbol")
+    tokens = pd.DataFrame(rows, columns=["symbol", "token", "angel_symbol"]).drop_duplicates("symbol")
 
     # Angel One tokens are optional (only the tick-level feed needs them); the Upstox key is the ISIN.
     uni = eq.merge(tokens, on="symbol", how="left")
     missing = int(uni["token"].isna().sum())
-    uni["token"] = uni["token"].fillna(uni["isin"])
+    uni["token"] = uni["token"].fillna(uni["isin"]).astype(str)
     uni["angel_symbol"] = uni["angel_symbol"].fillna("")
     uni["upstox_key"] = "NSE_EQ|" + uni["isin"]
     uni = uni[["symbol", "name", "isin", "listing_date", "token", "angel_symbol", "upstox_key"]].sort_values("symbol")

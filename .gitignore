@@ -3,7 +3,6 @@
 site/
 data/history/
 data/monthly/
-data/fno.csv
 data/raw/
 data/session.json
 data/results.json
